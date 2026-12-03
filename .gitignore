@@ -1,0 +1,8 @@
+node_modules/
+.env
+uploads/*
+!uploads/.gitkeep
+mobile_app/
+customer_app/
+partner_app/
+.DS_Store

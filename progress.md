@@ -1,0 +1,173 @@
+# Project Progress Tracker — Care & Shopping Companion Service
+
+> **Rule:** Always read this file before writing or modifying code. Update this file after completing every feature or prompt.
+
+---
+
+## Phase 1: Project Bootstrap & Core Infrastructure
+- [x] Initialize Node.js CommonJS project (`package.json`) and install core dependencies (`express`, `mongoose`, `dotenv`, `cors`, `helmet`, `morgan`, `jsonwebtoken`, `bcryptjs`, `multer`, `socket.io`)
+- [x] Create `AGENTS.md` and `progress.md`
+- [x] Create `.env.example`, `.env`, and `.gitignore`
+- [x] Configure MongoDB connection (`src/config/db.js`)
+- [x] Create standardized response & error utilities (`src/utils/apiResponse.js`, `src/utils/appError.js`)
+- [x] Create core middlewares:
+  - [x] JWT Auth middleware (`src/middlewares/auth.middleware.js`)
+  - [x] Centralized Error Handler & 404 middleware (`src/middlewares/error.middleware.js`)
+  - [x] Multer file upload config (`src/middlewares/upload.middleware.js`)
+- [x] Configure Express app (`src/app.js`) and HTTP + Socket.IO server (`server.js`)
+- [x] Implement health check route (`GET /api/health`)
+- [x] Verify server starts cleanly on `PORT` from `.env` and responds to `GET /api/health`
+
+---
+
+## Phase 2: Authentication & User Management
+- [x] Create `User` Mongoose model (`src/models/User.js`) supporting `customer`, `companion`, and `admin` roles, address with `[lat, lng]` coordinates, and `companionProfile` (services offered, qualification, KYC status & docs, preferred customer gender, availability, rating, total trips)
+- [x] Create JWT token helper (`src/utils/token.js`)
+- [x] Extend `protect` middleware (`src/middlewares/auth.middleware.js`) to load authenticated `User` from MongoDB
+- [x] Extend Multer upload middleware (`src/middlewares/upload.middleware.js`) for KYC (`kyc/`) and profile photo (`profiles/`) uploads + `buildUploadUrl` helper
+- [x] Implement Auth controller (`src/controllers/authController.js`) & routes (`src/routes/authRoutes.js`)
+- [x] Implement Admin controller (`src/controllers/adminController.js`) & routes (`src/routes/adminRoutes.js`)
+- [x] Verify all Auth, Profile, KYC upload, and Admin verification endpoints end-to-end
+
+---
+
+## Phase 3: Booking & Pricing Module
+- [x] Create transparent fare matrix and Haversine distance utility (`src/utils/pricing.js`)
+- [x] Create `Booking` Mongoose model (`src/models/Booking.js`) with auto-generated `bookingCode` (`CARE-XXXX`), `bookedBy`, `beneficiaryDetails`, `serviceType`, `preferredCompanionGender`, `durationType`, schedule, pickup & destination locations, `specialInstructions`, `pricing` (with Razorpay fields), `assignedCompanion`, and lifecycle `status`
+- [x] Implement Booking controller (`src/controllers/bookingController.js`) & routes (`src/routes/bookingRoutes.js`):
+  - [x] `POST /api/bookings/calculate-fare`
+  - [x] `POST /api/bookings`
+  - [x] `GET /api/bookings/my-bookings`
+  - [x] `GET /api/bookings/available-jobs` (KYC-verified companions, service & bidirectional gender preference & distance matching)
+  - [x] `POST /api/bookings/:id/accept` (atomic `findOneAndUpdate` job acceptance)
+- [x] Verify fare calculation, booking creation, filtering, and concurrent atomic acceptance end-to-end
+
+---
+
+## Phase 4: Real-Time Tracking, Activity Timeline & Proof Uploads
+- [x] Extend `Booking` model (`src/models/Booking.js`) with `timelineUpdates` (`status`, `message`, `photoUrl`, `timestamp`, `updatedBy`) and progression statuses (`reached_hospital_or_market`, `consultation_or_shopping_done`)
+- [x] Extend Multer upload middleware (`src/middlewares/upload.middleware.js`) to store proof photos (`photo`, `proof`) in `uploads/proofs/`
+- [x] Integrate booking room support (`booking_<bookingId>`) in `server.js` (`join_booking`, `leave_booking`, `location_update` -> `companion_location`) and emit `booking_updated` from booking updates
+- [x] Implement live tracking & proof APIs in `src/controllers/bookingController.js` & `src/routes/bookingRoutes.js`:
+  - [x] `PATCH /api/bookings/:id/status`
+  - [x] `POST /api/bookings/:id/upload-proof`
+  - [x] `GET /api/bookings/:id/live-status`
+- [x] Verify REST endpoints, file uploads, `totalTrips` increment, and real-time Socket.IO `booking_updated` delivery end-to-end
+
+---
+
+## Phase 5: Payments, Reviews/Ratings, Safety SOS & API Docs
+- [x] Update `.env.example` with optional `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET`
+- [x] Create `Review` (`src/models/Review.js`) and `SosAlert` (`src/models/SosAlert.js`) Mongoose models and add `isReviewed` flag to `Booking`
+- [x] Implement Razorpay Payment controller (`src/controllers/paymentController.js`) & routes (`src/routes/paymentRoutes.js`) with live + mock modes (`POST /api/payments/create-order`, `POST /api/payments/verify`)
+- [x] Implement Review & Rating endpoint (`POST /api/bookings/:id/review`) with automatic average rating recalculation on `User.companionProfile.rating`
+- [x] Implement Emergency SOS endpoint (`POST /api/bookings/:id/sos`) persisting high-priority GPS alerts and emitting `sos_alert` via Socket.IO
+- [x] Generate comprehensive Flutter integration guide (`POSTMAN_API_DOCS.md`)
+- [x] Verify payment, review rating recalculation, and SOS Socket.IO flows end-to-end
+
+---
+
+## Phase 6: Push Notifications, Cloud Storage & Security Hardening
+- [x] Install `firebase-admin`, `cloudinary`, `express-rate-limit`, and `compression`
+- [x] Add `fcmToken` field to `User` model (`src/models/User.js`) and implement `PATCH /api/auth/fcm-token`
+- [x] Implement Firebase Admin (HTTP v1) push utility (`src/utils/sendNotification.js`) with safe fallback when credentials aren't configured, and trigger notifications on booking acceptance, status updates, proof uploads, and SOS alerts
+- [x] Implement Cloudinary upload helper (`src/utils/cloudinary.js`) with local disk fallback and wire it into KYC, profile photo, and booking proof uploads
+- [x] Add rate limiting (`src/middlewares/rateLimit.middleware.js` — 5 req / 15 min on `/api/auth/send-otp`, general limit on `/api`), `compression`, and hardened CORS in `src/app.js`
+- [x] Update `.env.example` and verify FCM token saving, fallback notifications, Cloudinary local fallback, and OTP rate-limiting end-to-end
+
+---
+
+## Phase 7: Cancellation, Admin Management & Local Seeding Readiness
+- [x] Extend `Booking` model (`src/models/Booking.js`) with `cancellationReason` and `cancelledBy`
+- [x] Implement booking cancellation (`PATCH /api/bookings/:id/cancel`) with automatic `refunded` status update for paid bookings, socket broadcast, and companion notification
+- [x] Implement companion reviews listing (`GET /api/bookings/companion/:companionId/reviews`)
+- [x] Extend Admin APIs (`src/controllers/adminController.js`, `src/routes/adminRoutes.js`): `GET /api/admin/companions`, `GET /api/admin/sos-alerts`, `PATCH /api/admin/sos-alerts/:id`
+- [x] Create local admin seed script (`src/scripts/seedAdmin.js` -> `npm run seed:admin`) and verify all new endpoints end-to-end
+
+---
+
+## Created Files
+- `AGENTS.md` — Project coding standards and workflow rules
+- `progress.md` — Module, file, model, and endpoint tracker
+- `POSTMAN_API_DOCS.md` — Full REST & Socket.IO API documentation for Flutter integration
+- `package.json` — CommonJS project manifest, scripts (`start`, `dev`, `seed:admin`), and dependencies
+- `.env.example` — Environment variable template
+- `.env` — Local development environment configuration (gitignored)
+- `.gitignore` — Git ignore rules (`node_modules`, `.env`, `uploads`, logs)
+- `server.js` — HTTP server, Socket.IO initialization & booking room handlers, DB connection, and graceful shutdown
+- `src/app.js` — Express application setup, `trust proxy`, `helmet`, `compression`, CORS, `morgan`, body parsers, static uploads, rate-limited `/api` routes, and error handlers
+- `src/config/db.js` — Mongoose MongoDB connection, disconnect, and status helpers
+- `src/scripts/seedAdmin.js` — Local admin user seed script (`+919999999999`)
+- `src/models/User.js` — User & CompanionProfile Mongoose schema (including `fcmToken`) and enum constants
+- `src/models/Booking.js` — Booking Mongoose schema with atomic `bookingCode` generation, `timelineUpdates`, `isReviewed`, `cancellationReason`, and `cancelledBy`
+- `src/models/Review.js` — Booking ratings (1–5) & feedback Mongoose schema
+- `src/models/SosAlert.js` — High-priority SOS emergency alert Mongoose schema
+- `src/controllers/health.controller.js` — Health check request handler
+- `src/controllers/authController.js` — OTP auth, FCM token update, profile retrieval/update, and companion KYC submission handlers
+- `src/controllers/adminController.js` — Admin companion listing, KYC verification, and SOS alert listing/resolution handlers
+- `src/controllers/bookingController.js` — Fare calculator, booking creation, cancellation, customer history, job discovery, atomic acceptance, status progression, proof uploads, live tracking, review, companion reviews, SOS, and FCM notification triggers
+- `src/controllers/paymentController.js` — Razorpay order creation & signature verification (live + mock mode)
+- `src/routes/health.routes.js` — Health check router
+- `src/routes/authRoutes.js` — Auth, FCM token, profile, and companion KYC routes
+- `src/routes/adminRoutes.js` — Admin routes
+- `src/routes/bookingRoutes.js` — Booking, pricing, live tracking, proof upload, cancel, review, and SOS routes
+- `src/routes/paymentRoutes.js` — Razorpay payment order & verification routes
+- `src/routes/index.js` — Central API router mounted at `/api`
+- `src/middlewares/auth.middleware.js` — JWT verification (`protect` with DB user lookup) and role-based access (`authorizeRoles`)
+- `src/middlewares/error.middleware.js` — `notFoundHandler` and centralized `errorHandler`
+- `src/middlewares/upload.middleware.js` — Multer disk storage (`receipts`, `proofs`, `kyc`, `profiles`, `general`), MIME filter, size limit, and `buildUploadUrl`
+- `src/middlewares/rateLimit.middleware.js` — `otpRateLimiter` (5/15m) and general `apiRateLimiter`
+- `src/utils/apiResponse.js` — Standardized `sendSuccess` and `sendError` JSON helpers
+- `src/utils/appError.js` — Custom operational `AppError` class
+- `src/utils/token.js` — JWT access token signing helper
+- `src/utils/pricing.js` — Service/duration fare matrix (`calculateFare`) and Haversine distance (`calculateDistanceKm`)
+- `src/utils/sendNotification.js` — Firebase Admin SDK (HTTP v1) push notification helper with safe local fallback
+- `src/utils/cloudinary.js` — Cloudinary uploader with automatic temp cleanup and local disk fallback
+
+---
+
+## Database Models (`src/models/`)
+- `User` (`src/models/User.js`) — Core user account for `customer`, `companion`, and `admin` roles, address/coordinates, `fcmToken`, and embedded `companionProfile`.
+- `Booking` (`src/models/Booking.js`) — Care/hospital/shopping bookings with `bookingCode`, `beneficiaryDetails`, `serviceType`, `durationType`, `preferredCompanionGender`, pickup/destination locations, `pricing`, `assignedCompanion`, `status`, `timelineUpdates`, `isReviewed`, `cancellationReason`, and `cancelledBy`.
+- `Review` (`src/models/Review.js`) — Post-completion customer reviews (1–5 stars + feedback) linked uniquely to a booking.
+- `SosAlert` (`src/models/SosAlert.js`) — High-priority SOS alert records with GPS coordinates, triggered user/role, and alert status.
+
+---
+
+## API Endpoints (`src/routes/`)
+| Method | Endpoint | Auth | Description | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| `GET` | `/api/health` | Public | Server & database health check | Done |
+| `POST` | `/api/auth/send-otp` | Public (5/15m IP limit) | Send/mock OTP to phone number | Done |
+| `POST` | `/api/auth/verify-otp` | Public | Verify mock OTP (`123456`), create/fetch user, return JWT & profile | Done |
+| `GET` | `/api/auth/me` | JWT (`protect`) | Get authenticated user's profile | Done |
+| `PATCH` | `/api/auth/fcm-token` | JWT (`protect`) | Save or update user's FCM device token | Done |
+| `PUT` | `/api/auth/profile` | JWT (`protect`) | Update profile details, optional photo upload, and address | Done |
+| `POST` | `/api/auth/companion/kyc` | JWT (`companion`) | Upload KYC docs (`aadhaar`, `idCard`, `selfie`) and select services | Done |
+| `GET` | `/api/admin/companions` | JWT (`admin`) | List companions (`?kycStatus=pending\|verified\|rejected`) | Done |
+| `PATCH` | `/api/admin/companion/:id/verify` | JWT (`admin`) | Approve (`verified`) or reject (`rejected`) companion KYC | Done |
+| `GET` | `/api/admin/sos-alerts` | JWT (`admin`) | List SOS alerts (`?status=active\|acknowledged\|resolved`) | Done |
+| `PATCH` | `/api/admin/sos-alerts/:id` | JWT (`admin`) | Acknowledge or resolve an SOS alert | Done |
+| `POST` | `/api/bookings/calculate-fare` | Public | Calculate transparent fare for `serviceType` & `durationType` | Done |
+| `POST` | `/api/bookings` | JWT (`customer`, `admin`) | Create a new care/shopping booking | Done |
+| `GET` | `/api/bookings/my-bookings` | JWT (`protect`) | List active & past bookings (`?type=active\|past`) | Done |
+| `GET` | `/api/bookings/available-jobs` | JWT (`companion`) | List nearby open jobs matching verified companion's services & gender prefs | Done |
+| `POST` | `/api/bookings/:id/accept` | JWT (`companion`) | Atomically accept an open booking | Done |
+| `PATCH` | `/api/bookings/:id/cancel` | JWT (`customer`, `admin`) | Cancel booking before in-progress (marks paid booking as refunded) | Done |
+| `PATCH` | `/api/bookings/:id/status` | JWT (`companion`) | Update booking progress step and append timeline log | Done |
+| `POST` | `/api/bookings/:id/upload-proof` | JWT (`companion`) | Upload prescription, lab report, or shopping bill/bag proof to timeline | Done |
+| `GET` | `/api/bookings/:id/live-status` | JWT (`protect`) | Fetch booking details and chronological `timelineUpdates` | Done |
+| `POST` | `/api/payments/create-order` | JWT (`customer`, `admin`) | Create Razorpay order (live or mock mode) for a booking | Done |
+| `POST` | `/api/payments/verify` | JWT (`customer`, `admin`) | Verify Razorpay payment signature and mark `paymentStatus: 'paid'` | Done |
+| `POST` | `/api/bookings/:id/review` | JWT (`customer`, `admin`) | Submit 1–5 star rating & feedback and recalculate companion average rating | Done |
+| `GET` | `/api/bookings/companion/:companionId/reviews` | JWT (`protect`) | Fetch paginated reviews & average rating for a companion | Done |
+| `POST` | `/api/bookings/:id/sos` | JWT (`protect`) | Trigger high-priority SOS alert with GPS and emit `sos_alert` | Done |
+
+---
+
+## Real-Time Socket.IO Events (`server.js`)
+- `join_booking` / `leave_booking`: Client joins or leaves room `booking_<bookingId>`
+- `booking_updated`: Emitted to `booking_<bookingId>` on booking assignment, cancellation, payment verification, status updates, proof uploads, and SOS alerts
+- `location_update` -> `companion_location`: Relays live companion coordinates (`lat`, `lng`) to `booking_<bookingId>`
+- `sos_alert`: Emitted to `booking_<bookingId>` and globally on emergency SOS trigger
+- `booking:assigned`: Global broadcast on companion acceptance

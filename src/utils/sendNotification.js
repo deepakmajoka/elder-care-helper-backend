@@ -1,69 +1,5 @@
-const fs = require('fs');
-const path = require('path');
-const admin = require('firebase-admin');
 const User = require('../models/User');
-
-let firebaseInitialized = false;
-let initializationAttempted = false;
-
-/**
- * Lazily initialize Firebase Admin SDK using service account credentials from env.
- * Falls back safely if credentials are not configured.
- * @returns {boolean}
- */
-const initFirebaseAdmin = () => {
-  if (firebaseInitialized) return true;
-  if (initializationAttempted) return false;
-  initializationAttempted = true;
-
-  if (admin.apps.length > 0) {
-    firebaseInitialized = true;
-    return true;
-  }
-
-  try {
-    let serviceAccount = null;
-
-    if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
-      serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
-    } else if (process.env.FIREBASE_SERVICE_ACCOUNT_PATH) {
-      const resolvedPath = path.resolve(
-        process.cwd(),
-        process.env.FIREBASE_SERVICE_ACCOUNT_PATH
-      );
-      if (fs.existsSync(resolvedPath)) {
-        serviceAccount = JSON.parse(fs.readFileSync(resolvedPath, 'utf8'));
-      }
-    } else if (
-      process.env.FIREBASE_PROJECT_ID &&
-      process.env.FIREBASE_CLIENT_EMAIL &&
-      process.env.FIREBASE_PRIVATE_KEY
-    ) {
-      serviceAccount = {
-        project_id: process.env.FIREBASE_PROJECT_ID,
-        client_email: process.env.FIREBASE_CLIENT_EMAIL,
-        private_key: process.env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, '\n'),
-      };
-    }
-
-    if (!serviceAccount) {
-      console.warn(
-        '[FCM] Firebase credentials not configured. Push notifications will use safe local fallback.'
-      );
-      return false;
-    }
-
-    admin.initializeApp({
-      credential: admin.credential.cert(serviceAccount),
-    });
-    firebaseInitialized = true;
-    console.log('[FCM] Firebase Admin SDK initialized.');
-    return true;
-  } catch (error) {
-    console.error(`[FCM] Failed to initialize Firebase Admin SDK: ${error.message}`);
-    return false;
-  }
-};
+const { initFirebaseAdmin, getMessaging } = require('../config/firebase');
 
 /**
  * Convert notification data payload values to strings as required by FCM HTTP v1.
@@ -121,7 +57,7 @@ const sendPushNotification = async ({ token, title, body, data = {} }) => {
       },
     };
 
-    const messageId = await admin.messaging().send(message);
+    const messageId = await getMessaging().send(message);
     return { sent: true, messageId };
   } catch (error) {
     console.error(`[FCM] Error sending push notification: ${error.message}`);

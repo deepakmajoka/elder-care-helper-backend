@@ -14,12 +14,21 @@ const { sendSuccess } = require('../utils/apiResponse');
 const { calculateFare, calculateDistanceKm } = require('../utils/pricing');
 const { calculateCommissionSplit } = require('../config/commission');
 const { resolveUploadedFileUrl } = require('../utils/cloudinary');
-const { sendNotificationToUser } = require('../utils/sendNotification');
+const {
+  sendPushNotification,
+  sendNotificationToUser,
+} = require('../utils/sendNotification');
 
 const APPROVED_KYC_STATUSES = ['approved', 'verified'];
 const MAX_MATCH_RADIUS_KM = 8;
 const MAX_MATCH_RADIUS_METERS = 8000;
 const ACTIVE_START_STAGES = ['in_progress', 'reached_hospital_or_market'];
+const SERVICE_TITLES = {
+  hospital_visit: 'Hospital Visit Companion',
+  shopping_helper: 'Shopping Helper (Mall / Market)',
+  bank_govt_work: 'Bank & Govt Work',
+  medicine_errand: 'Medicine & Lab Errand',
+};
 
 const ACTIVE_STATUSES = [
   'pending_assignment',
@@ -441,6 +450,7 @@ const createBooking = async (req, res, next) => {
     }
 
     const commissionSplit = calculateCommissionSplit(fare.totalAmount);
+    const offerExpiresAt = new Date(Date.now() + 60 * 1000);
 
     const booking = await Booking.create({
       bookedBy: req.user._id,
@@ -469,6 +479,7 @@ const createBooking = async (req, res, next) => {
       companionEarningAmount: commissionSplit.companionEarningAmount,
       payoutStatus: 'pending',
       assignedCompanion: null,
+      offerExpiresAt,
       status: 'pending_assignment',
       timelineUpdates: [
         {
@@ -533,6 +544,12 @@ const createBooking = async (req, res, next) => {
       nearbyPartnersMatched = eligibleNearby.length;
       const io = req.app.get('io');
       const partnerPayloadBooking = stripStartPin(booking);
+      const offerExpiresAtIso = booking.offerExpiresAt
+        ? booking.offerExpiresAt.toISOString()
+        : new Date(Date.now() + 60 * 1000).toISOString();
+      const serviceTitle =
+        SERVICE_TITLES[booking.serviceType] ||
+        booking.serviceType.replace(/_/g, ' ');
 
       await Promise.all(
         eligibleNearby.map(async (comp) => {
@@ -543,21 +560,29 @@ const createBooking = async (req, res, next) => {
               bookingId: booking._id.toString(),
               bookingCode: booking.bookingCode,
               serviceType: booking.serviceType,
+              companionEarningAmount: booking.companionEarningAmount,
+              offerExpiresAt: offerExpiresAtIso,
               matchRadiusKm: MAX_MATCH_RADIUS_KM,
               matchRadiusPreference: resolvedMatchPref,
               timestamp: new Date().toISOString(),
             });
           }
 
-          await sendNotificationToUser(comp._id, {
-            title: `New Job Nearby (${booking.bookingCode})`,
-            body: `New ${booking.serviceType.replace(/_/g, ' ')} request within ${MAX_MATCH_RADIUS_KM} km.`,
-            data: {
-              type: 'new_job_available',
-              bookingId: booking._id.toString(),
-              bookingCode: booking.bookingCode,
-            },
-          });
+          const hasValidFcmToken =
+            typeof comp.fcmToken === 'string' && comp.fcmToken.trim().length > 0;
+          if (hasValidFcmToken) {
+            await sendPushNotification({
+              token: comp.fcmToken,
+              title: 'New CareBuddy Job Nearby! (Accept in 60s)',
+              body: `${serviceTitle} • Net Earning ₹${booking.companionEarningAmount}`,
+              data: {
+                bookingId: booking._id.toString(),
+                type: 'NEW_JOB',
+                offerExpiresAt: offerExpiresAtIso,
+                bookingCode: booking.bookingCode,
+              },
+            });
+          }
         })
       );
     }

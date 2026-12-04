@@ -106,6 +106,13 @@
 
 ---
 
+## Phase 10: Online-Only FCM Push Notifications & 60-Second Priority Accept Window
+- [x] Create safe Firebase Admin initializer (`src/config/firebase.js`) reading `FIREBASE_SERVICE_ACCOUNT_PATH` or `firebase-service-account.json` (graceful local dev skip) and wire `src/utils/sendNotification.js`
+- [x] Set `User.fcmToken` default to `null` and update `PATCH /api/auth/fcm-token` (`src/controllers/authController.js`) to support saving on login / going online and clearing (`null`) on offline or logout
+- [x] Add `offerExpiresAt` (`Date.now() + 60 * 1000`) to `Booking` (`src/models/Booking.js`), include it in `new_job_available` Socket.IO payloads, and send high-priority FCM push notifications (`NEW_JOB`) only to online KYC-approved companions within 8 km with non-null `fcmToken`
+
+---
+
 ## Created Files
 - `AGENTS.md` — Project coding standards and workflow rules
 - `progress.md` — Module, file, model, and endpoint tracker
@@ -118,6 +125,7 @@
 - `src/app.js` — Express application setup, `trust proxy`, `helmet`, `compression`, CORS, `morgan`, body parsers, static uploads, rate-limited `/api` routes, and error handlers
 - `src/config/db.js` — Mongoose MongoDB connection, disconnect, and status helpers
 - `src/config/commission.js` — Configurable platform commission percent (`PLATFORM_COMMISSION_PERCENT`) and 20/80 split helper
+- `src/config/firebase.js` — Safe Firebase Admin SDK initializer (`FIREBASE_SERVICE_ACCOUNT_PATH` / `firebase-service-account.json` with dev fallback)
 - `src/scripts/seedAdmin.js` — Local admin user seed script (`+919999999999`)
 - `src/models/User.js` — User & CompanionProfile Mongoose schema (including `fcmToken`, `upiId`, `bankAccountNumber`, `ifscCode`, `accountHolderName`) and enum constants
 - `src/models/Payment.js` — Pre-booking Razorpay payment order & verification Mongoose schema
@@ -203,3 +211,12 @@
 - `locationUpdate` / `location_update` -> `partner_location_update` & `companion_location`: Updates partner `[lng, lat]`, `city`, `state`, saves `Booking.lastPartnerLocation`, and relays live location to `booking_<bookingId>`
 - `sos_alert`: Emitted to `booking_<bookingId>` and globally on emergency SOS trigger
 - `booking:assigned`: Global broadcast on companion acceptance
+
+---
+
+## Partner App (`partner_app/`) Updates
+- Added `firebase_core`, `firebase_messaging`, and `flutter_local_notifications`, plus Android `POST_NOTIFICATIONS` permission in `partner_app/android/app/src/main/AndroidManifest.xml`.
+- Created `partner_app/lib/core/services/notification_service.dart` with safe Firebase initialization (`initializeFirebaseSafely`), permission/token helpers (`requestPermissionAndGetToken`), foreground/background/terminated listeners (`bindListeners`), and high-importance local job banners (`showLocalJobBanner`).
+- Registered `@pragma('vm:entry-point')` `firebaseMessagingBackgroundHandler` and `partnerNavigatorKey` in `partner_app/lib/main.dart`.
+- Added `offerExpiresAt` parsing in `partner_app/lib/models/booking_model.dart`, 60-second expiry fallback + silent refresh mode in `partner_app/lib/providers/companion_provider.dart`, and `syncFcmToken` (`PATCH /api/auth/fcm-token`) on login, Online/Offline toggle, and logout in `partner_app/lib/providers/auth_provider.dart` and `partner_app/lib/screens/auth/login_screen.dart`.
+- Added 5-second silent dashboard auto-refresh (`Timer.periodic`) while online, notification foreground/tap handling, and live per-second `_OfferCountdownBadge` (`Accept Within Xs` / `Standard Queue`) on incoming job cards and alerts in `partner_app/lib/screens/companion/companion_home_screen.dart`.

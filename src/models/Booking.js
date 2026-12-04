@@ -342,6 +342,10 @@ const bookingSchema = new mongoose.Schema(
       ref: 'User',
       default: null,
     },
+    offerExpiresAt: {
+      type: Date,
+      default: null,
+    },
     status: {
       type: String,
       enum: {
@@ -381,6 +385,10 @@ const bookingSchema = new mongoose.Schema(
 bookingSchema.pre('validate', function enforcePaidBookingAndCommission() {
   if (this.isNew && !this.startPin) {
     this.startPin = String(crypto.randomInt(1000, 10000));
+  }
+
+  if (this.isNew && !this.offerExpiresAt) {
+    this.offerExpiresAt = new Date(Date.now() + 60 * 1000);
   }
 
   if (

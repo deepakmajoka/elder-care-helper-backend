@@ -6,3 +6,4 @@ mobile_app/
 customer_app/
 partner_app/
 .DS_Store
+*firebase-service-account*.json

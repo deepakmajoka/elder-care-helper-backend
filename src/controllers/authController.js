@@ -191,6 +191,11 @@ const verifyOtp = async (req, res, next) => {
       isNewUser = true;
     }
 
+    if (typeof req.body.fcmToken === 'string' && req.body.fcmToken.trim()) {
+      user.fcmToken = req.body.fcmToken.trim();
+      await user.save();
+    }
+
     const token = generateAccessToken(user);
 
     return sendSuccess(res, 200, 'OTP verified successfully', {
@@ -324,6 +329,18 @@ const updateProfile = async (req, res, next) => {
         }
         user.companionProfile.isAvailable = wantAvailable;
         user.isOnline = wantAvailable;
+        if (!wantAvailable) {
+          user.fcmToken = null;
+        }
+      }
+      if (
+        typeof req.body.fcmToken === 'string' &&
+        req.body.fcmToken.trim() &&
+        user.isOnline
+      ) {
+        user.fcmToken = req.body.fcmToken.trim();
+      } else if (req.body.fcmToken === null) {
+        user.fcmToken = null;
       }
 
       const resolvedUpiId = upiId !== undefined ? upiId : payoutDetails?.upiId;
@@ -441,13 +458,29 @@ const submitCompanionKyc = async (req, res, next) => {
 
 /**
  * PATCH /api/auth/fcm-token
- * Save or update the authenticated user's Firebase Cloud Messaging (FCM) device token.
+ * Save, update, or clear (pass null / empty string) the authenticated user's FCM device token.
  */
 const updateFcmToken = async (req, res, next) => {
   try {
     const rawToken = req.body.fcmToken;
-    if (!rawToken || typeof rawToken !== 'string' || !rawToken.trim()) {
-      return next(new AppError('A valid fcmToken string is required.', 400));
+    const shouldClear =
+      rawToken === null ||
+      rawToken === '' ||
+      req.body.clear === true;
+
+    if (shouldClear) {
+      req.user.fcmToken = null;
+      await req.user.save();
+
+      return sendSuccess(res, 200, 'FCM token cleared successfully', {
+        fcmToken: null,
+      });
+    }
+
+    if (typeof rawToken !== 'string' || !rawToken.trim()) {
+      return next(
+        new AppError('fcmToken must be a non-empty string or null to clear.', 400)
+      );
     }
 
     req.user.fcmToken = rawToken.trim();
@@ -543,6 +576,16 @@ const updateLocation = async (req, res, next) => {
         if (!user.companionProfile) user.companionProfile = {};
         user.companionProfile.isAvailable = wantOnline;
       }
+      if (!wantOnline) {
+        user.fcmToken = null;
+      }
+    }
+    if (typeof req.body.fcmToken === 'string' && req.body.fcmToken.trim()) {
+      if (user.isOnline || user.role !== 'companion') {
+        user.fcmToken = req.body.fcmToken.trim();
+      }
+    } else if (req.body.fcmToken === null) {
+      user.fcmToken = null;
     }
 
     await user.save();

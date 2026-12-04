@@ -190,7 +190,7 @@ const userSchema = new mongoose.Schema(
     fcmToken: {
       type: String,
       trim: true,
-      default: '',
+      default: null,
     },
     role: {
       type: String,

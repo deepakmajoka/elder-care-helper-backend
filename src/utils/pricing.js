@@ -20,6 +20,12 @@ const DURATION_LABELS = {
   full_day_8hrs: 'Full Day (8 Hours)',
 };
 
+const DURATION_MINUTES = {
+  '2_hours_shopping': 120,
+  half_day_4hrs: 240,
+  full_day_8hrs: 480,
+};
+
 const PRICING_MATRIX = {
   shopping_helper: {
     '2_hours_shopping': { baseAmount: 349, platformFee: 50, totalAmount: 399 },
@@ -71,6 +77,7 @@ const calculateFare = (serviceType, durationType) => {
     serviceType,
     durationType,
     durationLabel: DURATION_LABELS[durationType],
+    bookedDurationMinutes: DURATION_MINUTES[durationType] || 120,
     currency: 'INR',
     baseAmount: tier.baseAmount,
     platformFee: tier.platformFee,
@@ -110,6 +117,7 @@ module.exports = {
   SERVICE_TYPES,
   DURATION_TYPES,
   DURATION_LABELS,
+  DURATION_MINUTES,
   PRICING_MATRIX,
   calculateFare,
   calculateDistanceKm,

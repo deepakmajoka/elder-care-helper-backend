@@ -8,6 +8,7 @@ const { calculateFare } = require('../utils/pricing');
 const { emitBookingUpdated } = require('./bookingController');
 
 const hasLiveRazorpayConfig = () =>
+  String(process.env.PAYMENT_MODE || '').trim().toLowerCase() !== 'mock' &&
   Boolean(process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET);
 
 /**
@@ -75,6 +76,42 @@ const createOrder = async (req, res, next) => {
         return next(
           new AppError('Cannot initiate payment for a cancelled booking.', 400)
         );
+      }
+
+      if (
+        booking.status === 'awaiting_overtime_payment' &&
+        booking.overtimePaymentStatus === 'pending' &&
+        Number(booking.overtimeAmount) > 0
+      ) {
+        const overtimePaise = Math.round(Number(booking.overtimeAmount) * 100);
+        const overtimeOrderId = liveMode
+          ? await createLiveRazorpayOrder(
+              {
+                receipt: `${booking.bookingCode}_OT`,
+                notes: {
+                  bookingId: booking._id.toString(),
+                  bookingCode: booking.bookingCode,
+                  paymentType: 'overtime',
+                },
+              },
+              overtimePaise
+            )
+          : `order_mock_ot_${crypto.randomBytes(8).toString('hex')}`;
+
+        booking.overtimeRazorpayOrderId = overtimeOrderId;
+        await booking.save();
+
+        return sendSuccess(res, 200, 'Overtime payment order created successfully', {
+          mode: liveMode ? 'live' : 'mock',
+          paymentType: 'overtime',
+          keyId: liveMode ? process.env.RAZORPAY_KEY_ID : 'rzp_test_mock_key',
+          orderId: overtimeOrderId,
+          amount: overtimePaise,
+          amountInInr: booking.overtimeAmount,
+          currency: 'INR',
+          bookingId: booking._id,
+          bookingCode: booking.bookingCode,
+        });
       }
 
       if (booking.pricing?.paymentStatus === 'paid') {

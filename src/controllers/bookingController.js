@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const mongoose = require('mongoose');
 const Booking = require('../models/Booking');
 const Payment = require('../models/Payment');
@@ -22,7 +23,14 @@ const {
 const APPROVED_KYC_STATUSES = ['approved', 'verified'];
 const MAX_MATCH_RADIUS_KM = 8;
 const MAX_MATCH_RADIUS_METERS = 8000;
-const ACTIVE_START_STAGES = ['in_progress', 'reached_hospital_or_market'];
+const GRACE_PERIOD_MINUTES = 15;
+const OVERTIME_SLAB_MINUTES = 30;
+const OVERTIME_RATE_PER_SLAB_INR = 99;
+const ACTIVE_START_STAGES = [
+  'in_progress',
+  'reached_hospital_or_market',
+  'consultation_or_shopping_done',
+];
 const SERVICE_TITLES = {
   hospital_visit: 'Hospital Visit Companion',
   shopping_helper: 'Shopping Helper (Mall / Market)',
@@ -38,6 +46,7 @@ const ACTIVE_STATUSES = [
   'in_progress',
   'reached_hospital_or_market',
   'consultation_or_shopping_done',
+  'awaiting_overtime_payment',
 ];
 const PAST_STATUSES = ['completed', 'cancelled'];
 
@@ -56,8 +65,14 @@ const DEFAULT_STATUS_MESSAGES = {
   in_progress: 'Care / shopping assistance session is in progress.',
   reached_hospital_or_market: 'Reached hospital / market destination.',
   consultation_or_shopping_done: 'Consultation / shopping completed; heading back.',
+  awaiting_overtime_payment:
+    'Drop PIN verified. Overtime payment is pending before trip completion.',
   completed: 'Booking completed safely.',
 };
+
+const isMockPaymentMode = () =>
+  String(process.env.PAYMENT_MODE || '').trim().toLowerCase() === 'mock' ||
+  !(process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET);
 
 /**
  * Emit real-time booking_updated event to the booking's Socket.IO room.
@@ -74,6 +89,18 @@ const emitBookingUpdated = (req, booking, latestUpdate = null) => {
     bookingId,
     bookingCode: booking.bookingCode,
     status: booking.status,
+    isStartPinVerified: Boolean(booking.isStartPinVerified),
+    isDropPinVerified: Boolean(booking.isDropPinVerified),
+    actualStartTime: booking.actualStartTime || null,
+    actualEndTime: booking.actualEndTime || null,
+    bookedDurationMinutes: booking.bookedDurationMinutes || 120,
+    actualDurationMinutes: booking.actualDurationMinutes ?? null,
+    extraMinutesBilled: booking.extraMinutesBilled || 0,
+    overtimeAmount: booking.overtimeAmount || 0,
+    overtimePaymentStatus: booking.overtimePaymentStatus || 'none',
+    pricing: booking.pricing,
+    companionEarningAmount: booking.companionEarningAmount,
+    platformCommissionAmount: booking.platformCommissionAmount,
     latestUpdate,
     timelineUpdates: booking.timelineUpdates || [],
     updatedAt: booking.updatedAt || new Date().toISOString(),
@@ -220,6 +247,7 @@ const stripStartPin = (bookingOrDoc) => {
       ? bookingOrDoc.toObject()
       : { ...bookingOrDoc };
   delete obj.startPin;
+  delete obj.dropPin;
   return obj;
 };
 
@@ -458,6 +486,7 @@ const createBooking = async (req, res, next) => {
       serviceType,
       preferredCompanionGender: preferredCompanionGender || 'any',
       durationType,
+      bookedDurationMinutes: fare.bookedDurationMinutes || 120,
       scheduledDate: parsedDate,
       timeSlot: String(timeSlot).trim(),
       pickupLocation,
@@ -649,6 +678,7 @@ const getMyBookings = async (req, res, next) => {
         ownerId !== req.user._id.toString()
       ) {
         delete obj.startPin;
+        delete obj.dropPin;
       }
       return obj;
     });
@@ -853,17 +883,17 @@ const updateBookingStatus = async (req, res, next) => {
 
     const booking = await findAssignedBookingForCompanion(id, req.user._id);
 
-    if (booking.status === 'completed' || booking.status === 'cancelled') {
+    if (
+      booking.status === 'completed' ||
+      booking.status === 'cancelled' ||
+      booking.status === 'awaiting_overtime_payment'
+    ) {
       return next(
         new AppError(`Cannot update status once booking is ${booking.status}.`, 400)
       );
     }
 
-    if (
-      ACTIVE_START_STAGES.includes(status) &&
-      booking.status === 'reached_pickup' &&
-      !booking.isStartPinVerified
-    ) {
+    if (ACTIVE_START_STAGES.includes(status) && !booking.isStartPinVerified) {
       const providedPin =
         req.body.startPin !== undefined ? String(req.body.startPin).trim() : '';
       if (!providedPin || providedPin !== booking.startPin) {
@@ -875,25 +905,101 @@ const updateBookingStatus = async (req, res, next) => {
         );
       }
       booking.isStartPinVerified = true;
+      booking.actualStartTime = new Date();
+    } else if (status === 'in_progress' && !booking.actualStartTime) {
+      booking.actualStartTime = new Date();
+    }
+
+    const wasCompleted = booking.status === 'completed';
+    let finalStatus = status;
+    let statusMessage =
+      message && String(message).trim()
+        ? String(message).trim()
+        : DEFAULT_STATUS_MESSAGES[status] || `Status updated to ${status}`;
+
+    if (status === 'completed') {
+      if (!booking.isDropPinVerified) {
+        const providedDropPin =
+          req.body.dropPin !== undefined ? String(req.body.dropPin).trim() : '';
+        if (
+          !booking.dropPin ||
+          !providedDropPin ||
+          providedDropPin !== booking.dropPin
+        ) {
+          return next(
+            new AppError(
+              'Valid 4-digit trip drop PIN (dropPin) is required to complete the trip.',
+              400
+            )
+          );
+        }
+        booking.isDropPinVerified = true;
+      }
+
+      const actualEndTime = new Date();
+      const actualStartTime =
+        booking.actualStartTime || booking.updatedAt || booking.createdAt || actualEndTime;
+      if (!booking.actualStartTime) {
+        booking.actualStartTime = actualStartTime;
+      }
+      booking.actualEndTime = actualEndTime;
+
+      const elapsedMs = Math.max(
+        0,
+        actualEndTime.getTime() - new Date(actualStartTime).getTime()
+      );
+      const actualDurationMinutes = Math.ceil(elapsedMs / 60000);
+      const bookedDurationMinutes =
+        Number(booking.bookedDurationMinutes) > 0
+          ? Number(booking.bookedDurationMinutes)
+          : 120;
+
+      booking.bookedDurationMinutes = bookedDurationMinutes;
+      booking.actualDurationMinutes = actualDurationMinutes;
+
+      const graceLimitMinutes = bookedDurationMinutes + GRACE_PERIOD_MINUTES;
+      let extraMinutes = 0;
+      let slabs = 0;
+      let overtimeAmount = 0;
+
+      if (actualDurationMinutes > graceLimitMinutes) {
+        extraMinutes = actualDurationMinutes - bookedDurationMinutes;
+        slabs = Math.ceil(extraMinutes / OVERTIME_SLAB_MINUTES);
+        overtimeAmount = slabs * OVERTIME_RATE_PER_SLAB_INR;
+      }
+
+      booking.extraMinutesBilled = slabs * OVERTIME_SLAB_MINUTES;
+      booking.overtimeAmount = overtimeAmount;
+
+      if (overtimeAmount > 0) {
+        finalStatus = 'awaiting_overtime_payment';
+        booking.overtimePaymentStatus = 'pending';
+        if (!message || !String(message).trim()) {
+          statusMessage = `Drop PIN verified. Extra time: ${extraMinutes} min (${slabs} × 30-min slab). Overtime charge of ₹${overtimeAmount} is pending payment.`;
+        }
+      } else {
+        finalStatus = 'completed';
+        booking.overtimePaymentStatus = 'none';
+        const baseTotal = Number(booking.pricing?.totalAmount) || 0;
+        const baseSplit = calculateCommissionSplit(baseTotal);
+        booking.platformCommissionAmount = baseSplit.platformCommissionAmount;
+        booking.companionEarningAmount = baseSplit.companionEarningAmount;
+      }
     }
 
     const entry = {
-      status,
-      message:
-        message && String(message).trim()
-          ? String(message).trim()
-          : DEFAULT_STATUS_MESSAGES[status] || `Status updated to ${status}`,
+      status: finalStatus,
+      message: statusMessage,
       photoUrl: '',
       timestamp: new Date(),
       updatedBy: req.user._id,
     };
 
-    const wasCompleted = booking.status === 'completed';
-    booking.status = status;
+    booking.status = finalStatus;
     booking.timelineUpdates.push(entry);
     await booking.save();
 
-    if (status === 'completed' && !wasCompleted) {
+    if (finalStatus === 'completed' && !wasCompleted) {
       await User.findByIdAndUpdate(req.user._id, {
         $inc: { 'companionProfile.totalTrips': 1 },
       });
@@ -904,13 +1010,23 @@ const updateBookingStatus = async (req, res, next) => {
     emitBookingUpdated(req, booking, latestUpdate);
 
     await sendNotificationToUser(booking.bookedBy, {
-      title: `Booking Update (${booking.bookingCode})`,
-      body: entry.message,
+      title:
+        finalStatus === 'awaiting_overtime_payment'
+          ? `Overtime Payment Due (${booking.bookingCode})`
+          : `Booking Update (${booking.bookingCode})`,
+      body:
+        finalStatus === 'awaiting_overtime_payment'
+          ? `Drop PIN verified. Please pay ₹${booking.overtimeAmount} overtime fee to complete your booking.`
+          : entry.message,
       data: {
-        type: 'status_updated',
+        type:
+          finalStatus === 'awaiting_overtime_payment'
+            ? 'overtime_payment_due'
+            : 'status_updated',
         bookingId: booking._id.toString(),
         bookingCode: booking.bookingCode,
         status: booking.status,
+        overtimeAmount: String(booking.overtimeAmount || 0),
       },
     });
 
@@ -1035,6 +1151,7 @@ const getBookingLiveStatus = async (req, res, next) => {
     bookingObj.timelineUpdates = sortedTimeline;
     if (!isOwner && !isAdmin) {
       delete bookingObj.startPin;
+      delete bookingObj.dropPin;
     }
 
     return sendSuccess(res, 200, 'Live booking status fetched successfully', {
@@ -1403,6 +1520,144 @@ const getCompanionReviews = async (req, res, next) => {
   }
 };
 
+/**
+ * POST /api/bookings/:id/pay-overtime
+ * Customer pays pending overtime fee (supports PAYMENT_MODE=mock and Razorpay HMAC verification).
+ * Updates totalAmount, recalculates 80/20 commission split, completes booking, and emits booking_updated.
+ */
+const payOvertime = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const { razorpayOrderId, razorpayPaymentId, razorpaySignature } = req.body || {};
+
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return next(new AppError('Invalid booking ID.', 400));
+    }
+
+    const booking = await Booking.findById(id);
+    if (!booking) {
+      return next(new AppError('Booking not found.', 404));
+    }
+
+    const isOwner = booking.bookedBy.toString() === req.user._id.toString();
+    if (!isOwner && req.user.role !== 'admin') {
+      return next(
+        new AppError('You do not have permission to pay overtime for this booking.', 403)
+      );
+    }
+
+    if (booking.overtimePaymentStatus === 'paid') {
+      return next(
+        new AppError('Overtime payment has already been settled for this booking.', 400)
+      );
+    }
+
+    if (
+      booking.status !== 'awaiting_overtime_payment' ||
+      booking.overtimePaymentStatus !== 'pending' ||
+      !(Number(booking.overtimeAmount) > 0)
+    ) {
+      return next(
+        new AppError('This booking does not have a pending overtime charge.', 400)
+      );
+    }
+
+    let resolvedOrderId = razorpayOrderId
+      ? String(razorpayOrderId).trim()
+      : booking.overtimeRazorpayOrderId || '';
+    let resolvedPaymentId = razorpayPaymentId ? String(razorpayPaymentId).trim() : '';
+
+    if (!isMockPaymentMode()) {
+      if (!resolvedOrderId || !resolvedPaymentId || !razorpaySignature) {
+        return next(
+          new AppError(
+            'razorpayOrderId, razorpayPaymentId, and razorpaySignature are required to verify overtime payment.',
+            400
+          )
+        );
+      }
+
+      const expected = crypto
+        .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
+        .update(`${resolvedOrderId}|${resolvedPaymentId}`)
+        .digest('hex');
+
+      const sigBuf = Buffer.from(String(razorpaySignature), 'utf8');
+      const expBuf = Buffer.from(expected, 'utf8');
+      if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+        return next(new AppError('Invalid Razorpay overtime payment signature.', 400));
+      }
+    } else {
+      if (
+        razorpaySignature !== undefined &&
+        String(razorpaySignature).trim() === 'invalid_signature'
+      ) {
+        return next(new AppError('Invalid mock overtime payment signature.', 400));
+      }
+      if (!resolvedOrderId) {
+        resolvedOrderId = `order_mock_overtime_${crypto.randomBytes(6).toString('hex')}`;
+      }
+      if (!resolvedPaymentId) {
+        resolvedPaymentId = `pay_mock_overtime_${crypto.randomBytes(6).toString('hex')}`;
+      }
+    }
+
+    const baseTotal = Number(booking.pricing?.totalAmount) || 0;
+    const overtimeFee = Number(booking.overtimeAmount) || 0;
+    const finalTotalAmount = baseTotal + overtimeFee;
+    const split = calculateCommissionSplit(finalTotalAmount);
+
+    booking.pricing.totalAmount = finalTotalAmount;
+    booking.platformCommissionAmount = split.platformCommissionAmount;
+    booking.companionEarningAmount = split.companionEarningAmount;
+    booking.overtimePaymentStatus = 'paid';
+    booking.overtimeRazorpayOrderId = resolvedOrderId;
+    booking.overtimeRazorpayPaymentId = resolvedPaymentId;
+    booking.status = 'completed';
+
+    const entry = {
+      status: 'completed',
+      message: `Overtime payment of ₹${overtimeFee} verified (Total: ₹${finalTotalAmount}). Booking completed safely.`,
+      photoUrl: '',
+      timestamp: new Date(),
+      updatedBy: req.user._id,
+    };
+    booking.timelineUpdates.push(entry);
+    await booking.save();
+
+    if (booking.assignedCompanion) {
+      await User.findByIdAndUpdate(booking.assignedCompanion, {
+        $inc: { 'companionProfile.totalTrips': 1 },
+      });
+    }
+
+    const latestUpdate =
+      booking.timelineUpdates[booking.timelineUpdates.length - 1];
+    emitBookingUpdated(req, booking, latestUpdate);
+
+    if (booking.assignedCompanion) {
+      await sendNotificationToUser(booking.assignedCompanion, {
+        title: `Overtime Settled & Trip Completed (${booking.bookingCode})`,
+        body: `Customer paid ₹${overtimeFee} overtime fee. Total net earning credited: ₹${booking.companionEarningAmount}.`,
+        data: {
+          type: 'overtime_paid',
+          bookingId: booking._id.toString(),
+          bookingCode: booking.bookingCode,
+          overtimeAmount: String(overtimeFee),
+          companionEarningAmount: String(booking.companionEarningAmount),
+        },
+      });
+    }
+
+    return sendSuccess(res, 200, 'Overtime payment verified and booking completed', {
+      booking,
+      latestUpdate,
+    });
+  } catch (error) {
+    return next(error);
+  }
+};
+
 module.exports = {
   calculateBookingFare,
   createBooking,
@@ -1412,6 +1667,7 @@ module.exports = {
   updateBookingStatus,
   uploadBookingProof,
   getBookingLiveStatus,
+  payOvertime,
   submitBookingReview,
   triggerBookingSos,
   cancelBooking,

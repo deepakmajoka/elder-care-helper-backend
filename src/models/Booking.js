@@ -8,6 +8,7 @@ const BENEFICIARY_GENDERS = ['male', 'female', 'other'];
 const PAYMENT_STATUSES = ['paid', 'refunded'];
 const PAYMENT_METHODS = ['online'];
 const PAYOUT_STATUSES = ['pending', 'paid'];
+const OVERTIME_PAYMENT_STATUSES = ['none', 'pending', 'paid'];
 const MATCH_RADIUS_PREFERENCES = ['pickup', 'destination'];
 
 const isValidLngLatPair = (val) => {
@@ -30,6 +31,7 @@ const BOOKING_STATUSES = [
   'in_progress',
   'reached_hospital_or_market',
   'consultation_or_shopping_done',
+  'awaiting_overtime_payment',
   'completed',
   'cancelled',
 ];
@@ -296,6 +298,60 @@ const bookingSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    dropPin: {
+      type: String,
+      trim: true,
+    },
+    isDropPinVerified: {
+      type: Boolean,
+      default: false,
+    },
+    actualStartTime: {
+      type: Date,
+      default: null,
+    },
+    actualEndTime: {
+      type: Date,
+      default: null,
+    },
+    bookedDurationMinutes: {
+      type: Number,
+      default: 120,
+      min: 0,
+    },
+    actualDurationMinutes: {
+      type: Number,
+      default: null,
+      min: 0,
+    },
+    extraMinutesBilled: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    overtimeAmount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    overtimePaymentStatus: {
+      type: String,
+      enum: {
+        values: OVERTIME_PAYMENT_STATUSES,
+        message: 'Invalid overtimePaymentStatus: {VALUE}',
+      },
+      default: 'none',
+    },
+    overtimeRazorpayOrderId: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    overtimeRazorpayPaymentId: {
+      type: String,
+      trim: true,
+      default: '',
+    },
     specialInstructions: {
       type: String,
       trim: true,
@@ -385,6 +441,10 @@ const bookingSchema = new mongoose.Schema(
 bookingSchema.pre('validate', function enforcePaidBookingAndCommission() {
   if (this.isNew && !this.startPin) {
     this.startPin = String(crypto.randomInt(1000, 10000));
+  }
+
+  if (this.isNew && !this.dropPin) {
+    this.dropPin = String(crypto.randomInt(1000, 10000));
   }
 
   if (this.isNew && !this.offerExpiresAt) {
@@ -513,5 +573,6 @@ module.exports.BENEFICIARY_GENDERS = BENEFICIARY_GENDERS;
 module.exports.PAYMENT_STATUSES = PAYMENT_STATUSES;
 module.exports.PAYMENT_METHODS = PAYMENT_METHODS;
 module.exports.PAYOUT_STATUSES = PAYOUT_STATUSES;
+module.exports.OVERTIME_PAYMENT_STATUSES = OVERTIME_PAYMENT_STATUSES;
 module.exports.BOOKING_STATUSES = BOOKING_STATUSES;
 module.exports.MATCH_RADIUS_PREFERENCES = MATCH_RADIUS_PREFERENCES;

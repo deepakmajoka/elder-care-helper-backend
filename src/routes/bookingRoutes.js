@@ -8,6 +8,7 @@ const {
   updateBookingStatus,
   uploadBookingProof,
   getBookingLiveStatus,
+  payOvertime,
   submitBookingReview,
   triggerBookingSos,
   cancelBooking,
@@ -45,6 +46,9 @@ router.post(
   uploadBookingProof
 );
 router.get('/:id/live-status', protect, getBookingLiveStatus);
+
+// Overtime billing & payment settlement
+router.post('/:id/pay-overtime', protect, authorizeRoles('customer', 'admin'), payOvertime);
 
 // Post-trip review, cancellation & emergency SOS
 router.get('/companion/:companionId/reviews', protect, getCompanionReviews);

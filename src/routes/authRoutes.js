@@ -6,6 +6,7 @@ const {
   updateProfile,
   submitCompanionKyc,
   updateFcmToken,
+  updateLocation,
 } = require('../controllers/authController');
 const { protect, authorizeRoles } = require('../middlewares/auth.middleware');
 const { upload } = require('../middlewares/upload.middleware');
@@ -30,6 +31,7 @@ router.post('/verify-otp', verifyOtp);
 router.get('/me', protect, getMyProfile);
 router.put('/profile', protect, upload.single('profilePhoto'), updateProfile);
 router.patch('/fcm-token', protect, updateFcmToken);
+router.patch('/location', protect, updateLocation);
 
 // Companion KYC submission
 router.post(

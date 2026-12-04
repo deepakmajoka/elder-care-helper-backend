@@ -1,3 +1,4 @@
+const Booking = require('../models/Booking');
 const User = require('../models/User');
 const { COMPANION_SERVICES, PREFERRED_CUSTOMER_GENDERS } = require('../models/User');
 const AppError = require('../utils/appError');
@@ -6,6 +7,14 @@ const { generateAccessToken } = require('../utils/token');
 const { resolveUploadedFileUrl } = require('../utils/cloudinary');
 
 const SIGNUP_ROLES = ['customer', 'companion'];
+const APPROVED_KYC_STATUSES = ['approved', 'verified'];
+const ACTIVE_TRACKING_STATUSES = [
+  'companion_on_way',
+  'reached_pickup',
+  'in_progress',
+  'reached_hospital_or_market',
+  'consultation_or_shopping_done',
+];
 const DEFAULT_DEV_OTP = '123456';
 
 /**
@@ -225,13 +234,25 @@ const updateProfile = async (req, res, next) => {
       qualification,
       preferredCustomerGender,
       isAvailable,
+      isOnline,
       servicesOffered,
+      city,
+      state,
+      pincode,
+      upiId,
+      bankAccountNumber,
+      ifscCode,
+      accountHolderName,
+      payoutDetails,
     } = req.body;
 
     if (fullName !== undefined) user.fullName = String(fullName).trim();
     if (email !== undefined) user.email = email ? String(email).trim().toLowerCase() : undefined;
     if (gender !== undefined) user.gender = gender;
     if (age !== undefined) user.age = Number(age);
+    if (city !== undefined) user.city = String(city).trim();
+    if (state !== undefined) user.state = String(state).trim();
+    if (pincode !== undefined) user.pincode = String(pincode).trim();
 
     if (req.file) {
       user.profilePhoto = await resolveUploadedFileUrl(req.file, 'profiles');
@@ -241,25 +262,33 @@ const updateProfile = async (req, res, next) => {
 
     const parsedAddress = parseAddress(address);
     if (parsedAddress) {
+      const nextCity =
+        parsedAddress.city !== undefined
+          ? String(parsedAddress.city).trim()
+          : user.address?.city || user.city || '';
+      const nextPincode =
+        parsedAddress.pincode !== undefined
+          ? String(parsedAddress.pincode).trim()
+          : user.address?.pincode || user.pincode || '';
+
       user.address = {
         street:
           parsedAddress.street !== undefined
             ? String(parsedAddress.street).trim()
             : user.address?.street || '',
-        city:
-          parsedAddress.city !== undefined
-            ? String(parsedAddress.city).trim()
-            : user.address?.city || '',
-        pincode:
-          parsedAddress.pincode !== undefined
-            ? String(parsedAddress.pincode).trim()
-            : user.address?.pincode || '',
+        city: nextCity,
+        pincode: nextPincode,
         coordinates:
           parsedAddress.coordinates !== undefined
             ? parsedAddress.coordinates
             : user.address?.coordinates,
       };
+      if (nextCity) user.city = nextCity;
+      if (nextPincode) user.pincode = nextPincode;
     }
+
+    const requestedOnline =
+      isOnline !== undefined ? isOnline : isAvailable;
 
     if (user.role === 'companion') {
       if (!user.companionProfile) {
@@ -282,14 +311,44 @@ const updateProfile = async (req, res, next) => {
       if (servicesOffered !== undefined) {
         user.companionProfile.servicesOffered = parseServicesOffered(servicesOffered);
       }
-      if (isAvailable !== undefined) {
-        const wantAvailable = isAvailable === true || isAvailable === 'true';
-        if (wantAvailable && user.companionProfile.kycStatus !== 'verified') {
+      if (requestedOnline !== undefined) {
+        const wantAvailable =
+          requestedOnline === true || requestedOnline === 'true';
+        if (
+          wantAvailable &&
+          !APPROVED_KYC_STATUSES.includes(user.companionProfile.kycStatus)
+        ) {
           return next(
-            new AppError('Cannot mark companion as available until KYC is verified.', 400)
+            new AppError('Cannot mark companion as available until KYC is verified or approved.', 400)
           );
         }
         user.companionProfile.isAvailable = wantAvailable;
+        user.isOnline = wantAvailable;
+      }
+
+      const resolvedUpiId = upiId !== undefined ? upiId : payoutDetails?.upiId;
+      const resolvedBankAcc =
+        bankAccountNumber !== undefined
+          ? bankAccountNumber
+          : payoutDetails?.bankAccountNumber;
+      const resolvedIfsc =
+        ifscCode !== undefined ? ifscCode : payoutDetails?.ifscCode;
+      const resolvedHolderName =
+        accountHolderName !== undefined
+          ? accountHolderName
+          : payoutDetails?.accountHolderName;
+
+      if (resolvedUpiId !== undefined) {
+        user.companionProfile.upiId = String(resolvedUpiId).trim();
+      }
+      if (resolvedBankAcc !== undefined) {
+        user.companionProfile.bankAccountNumber = String(resolvedBankAcc).trim();
+      }
+      if (resolvedIfsc !== undefined) {
+        user.companionProfile.ifscCode = String(resolvedIfsc).trim().toUpperCase();
+      }
+      if (resolvedHolderName !== undefined) {
+        user.companionProfile.accountHolderName = String(resolvedHolderName).trim();
       }
     }
 
@@ -402,6 +461,160 @@ const updateFcmToken = async (req, res, next) => {
   }
 };
 
+/**
+ * PATCH /api/auth/location
+ * Partners continuously update current GeoJSON [lng, lat], city, state, and online state.
+ * Also broadcasts partner_location_update during active trips.
+ */
+const updateLocation = async (req, res, next) => {
+  try {
+    const user = req.user;
+    const rawCoords =
+      req.body.coordinates || req.body.currentLocation?.coordinates;
+
+    let lng;
+    let lat;
+    if (Array.isArray(rawCoords) && rawCoords.length === 2) {
+      lng = Number(rawCoords[0]);
+      lat = Number(rawCoords[1]);
+    } else if (req.body.lng !== undefined && req.body.lat !== undefined) {
+      lng = Number(req.body.lng);
+      lat = Number(req.body.lat);
+    }
+
+    if (
+      !Number.isFinite(lng) ||
+      !Number.isFinite(lat) ||
+      lng < -180 ||
+      lng > 180 ||
+      lat < -90 ||
+      lat > 90
+    ) {
+      return next(
+        new AppError(
+          'Valid coordinates [lng, lat] or lng and lat numbers are required.',
+          400
+        )
+      );
+    }
+
+    user.currentLocation = {
+      type: 'Point',
+      coordinates: [lng, lat],
+    };
+
+    const city =
+      req.body.city !== undefined ? String(req.body.city).trim() : user.city;
+    const state =
+      req.body.state !== undefined ? String(req.body.state).trim() : user.state;
+    const pincode =
+      req.body.pincode !== undefined
+        ? String(req.body.pincode).trim()
+        : user.pincode;
+
+    if (req.body.city !== undefined) user.city = city;
+    if (req.body.state !== undefined) user.state = state;
+    if (req.body.pincode !== undefined) user.pincode = pincode;
+
+    user.address = {
+      street: user.address?.street || '',
+      city: city || user.address?.city || '',
+      pincode: pincode || user.address?.pincode || '',
+      coordinates: [lat, lng],
+    };
+
+    if (req.body.isOnline !== undefined) {
+      const wantOnline =
+        req.body.isOnline === true || req.body.isOnline === 'true';
+      if (
+        wantOnline &&
+        user.role === 'companion' &&
+        !APPROVED_KYC_STATUSES.includes(user.companionProfile?.kycStatus)
+      ) {
+        return next(
+          new AppError(
+            'Cannot go online until your companion KYC is approved or verified.',
+            400
+          )
+        );
+      }
+      user.isOnline = wantOnline;
+      if (user.role === 'companion') {
+        if (!user.companionProfile) user.companionProfile = {};
+        user.companionProfile.isAvailable = wantOnline;
+      }
+    }
+
+    await user.save();
+
+    const locationText =
+      (req.body.locationText || req.body.address || '').trim() ||
+      [city, state].filter(Boolean).join(', ');
+
+    if (user.role === 'companion') {
+      const activeBookingFilter = {
+        assignedCompanion: user._id,
+        status: { $in: ACTIVE_TRACKING_STATUSES },
+      };
+      if (req.body.bookingId) {
+        activeBookingFilter._id = req.body.bookingId;
+      }
+
+      const activeBookings = await Booking.find(activeBookingFilter);
+      const io = req.app.get('io');
+      const now = new Date();
+
+      await Promise.all(
+        activeBookings.map(async (booking) => {
+          booking.lastPartnerLocation = {
+            type: 'Point',
+            coordinates: [lng, lat],
+            locationText,
+            city: city || '',
+            state: state || '',
+            updatedAt: now,
+          };
+          await booking.save();
+
+          if (io) {
+            const room = `booking_${booking._id.toString()}`;
+            io.to(room).emit('partner_location_update', {
+              bookingId: booking._id.toString(),
+              bookingCode: booking.bookingCode,
+              partnerId: user._id.toString(),
+              coordinates: [lng, lat],
+              lng,
+              lat,
+              locationText,
+              city: city || '',
+              state: state || '',
+              timestamp: now.toISOString(),
+            });
+            io.to(room).emit('companion_location', {
+              bookingId: booking._id.toString(),
+              lat,
+              lng,
+              locationText,
+              timestamp: now.toISOString(),
+            });
+          }
+        })
+      );
+    }
+
+    return sendSuccess(res, 200, 'Location updated successfully', {
+      currentLocation: user.currentLocation,
+      city: user.city,
+      state: user.state,
+      pincode: user.pincode,
+      isOnline: user.isOnline,
+      user,
+    });
+  } catch (error) {
+    return next(error);
+  }
+};
+
 module.exports = {
   sendOtp,
   verifyOtp,
@@ -409,4 +622,5 @@ module.exports = {
   updateProfile,
   submitCompanionKyc,
   updateFcmToken,
+  updateLocation,
 };

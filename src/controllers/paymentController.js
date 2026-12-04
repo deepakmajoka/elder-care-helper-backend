@@ -1,8 +1,10 @@
 const crypto = require('crypto');
 const mongoose = require('mongoose');
 const Booking = require('../models/Booking');
+const Payment = require('../models/Payment');
 const AppError = require('../utils/appError');
 const { sendSuccess } = require('../utils/apiResponse');
+const { calculateFare } = require('../utils/pricing');
 const { emitBookingUpdated } = require('./bookingController');
 
 const hasLiveRazorpayConfig = () =>
@@ -10,11 +12,11 @@ const hasLiveRazorpayConfig = () =>
 
 /**
  * Create an order on Razorpay Orders API when live keys are configured.
- * @param {object} booking
+ * @param {object} meta
  * @param {number} amountPaise
  * @returns {Promise<string>}
  */
-const createLiveRazorpayOrder = async (booking, amountPaise) => {
+const createLiveRazorpayOrder = async (meta, amountPaise) => {
   const credentials = Buffer.from(
     `${process.env.RAZORPAY_KEY_ID}:${process.env.RAZORPAY_KEY_SECRET}`
   ).toString('base64');
@@ -28,11 +30,8 @@ const createLiveRazorpayOrder = async (booking, amountPaise) => {
     body: JSON.stringify({
       amount: amountPaise,
       currency: 'INR',
-      receipt: booking.bookingCode,
-      notes: {
-        bookingId: booking._id.toString(),
-        bookingCode: booking.bookingCode,
-      },
+      receipt: meta.receipt,
+      notes: meta.notes || {},
     }),
   });
 
@@ -47,55 +46,117 @@ const createLiveRazorpayOrder = async (booking, amountPaise) => {
 
 /**
  * POST /api/payments/create-order
- * Create Razorpay order for a booking (falls back to mock mode when keys are absent).
+ * Create Razorpay order before booking confirmation (using serviceType & durationType),
+ * or for an existing bookingId when provided.
  */
 const createOrder = async (req, res, next) => {
   try {
-    const { bookingId } = req.body;
+    const { bookingId, serviceType, durationType } = req.body;
+    const liveMode = hasLiveRazorpayConfig();
 
-    if (!bookingId || !mongoose.Types.ObjectId.isValid(bookingId)) {
-      return next(new AppError('Valid bookingId is required.', 400));
+    if (bookingId !== undefined) {
+      if (!mongoose.Types.ObjectId.isValid(bookingId)) {
+        return next(new AppError('Valid bookingId is required.', 400));
+      }
+
+      const booking = await Booking.findById(bookingId);
+      if (!booking) {
+        return next(new AppError('Booking not found.', 404));
+      }
+
+      const isOwner = booking.bookedBy.toString() === req.user._id.toString();
+      if (!isOwner && req.user.role !== 'admin') {
+        return next(
+          new AppError('You do not have permission to pay for this booking.', 403)
+        );
+      }
+
+      if (booking.status === 'cancelled') {
+        return next(
+          new AppError('Cannot initiate payment for a cancelled booking.', 400)
+        );
+      }
+
+      if (booking.pricing?.paymentStatus === 'paid') {
+        return next(new AppError('This booking has already been paid.', 400));
+      }
+
+      const amountPaise = Math.round(booking.pricing.totalAmount * 100);
+      const orderId = liveMode
+        ? await createLiveRazorpayOrder(
+            {
+              receipt: booking.bookingCode,
+              notes: {
+                bookingId: booking._id.toString(),
+                bookingCode: booking.bookingCode,
+              },
+            },
+            amountPaise
+          )
+        : `order_mock_${crypto.randomBytes(8).toString('hex')}`;
+
+      booking.pricing.razorpayOrderId = orderId;
+      await booking.save();
+
+      return sendSuccess(res, 200, 'Payment order created successfully', {
+        mode: liveMode ? 'live' : 'mock',
+        keyId: liveMode ? process.env.RAZORPAY_KEY_ID : 'rzp_test_mock_key',
+        orderId,
+        amount: amountPaise,
+        amountInInr: booking.pricing.totalAmount,
+        currency: 'INR',
+        bookingId: booking._id,
+        bookingCode: booking.bookingCode,
+      });
     }
 
-    const booking = await Booking.findById(bookingId);
-    if (!booking) {
-      return next(new AppError('Booking not found.', 404));
-    }
-
-    const isOwner = booking.bookedBy.toString() === req.user._id.toString();
-    if (!isOwner && req.user.role !== 'admin') {
+    if (!serviceType || !durationType) {
       return next(
-        new AppError('You do not have permission to pay for this booking.', 403)
+        new AppError(
+          'serviceType and durationType are required to create a checkout payment order.',
+          400
+        )
       );
     }
 
-    if (booking.status === 'cancelled') {
-      return next(new AppError('Cannot initiate payment for a cancelled booking.', 400));
-    }
-
-    if (booking.pricing?.paymentStatus === 'paid') {
-      return next(new AppError('This booking has already been paid.', 400));
-    }
-
-    const amountPaise = Math.round(booking.pricing.totalAmount * 100);
-    const liveMode = hasLiveRazorpayConfig();
+    const fare = calculateFare(serviceType, durationType);
+    const amountPaise = Math.round(fare.totalAmount * 100);
+    const receipt = `CHK_${Date.now().toString(36).toUpperCase()}`;
 
     const orderId = liveMode
-      ? await createLiveRazorpayOrder(booking, amountPaise)
+      ? await createLiveRazorpayOrder(
+          {
+            receipt,
+            notes: {
+              userId: req.user._id.toString(),
+              serviceType,
+              durationType,
+            },
+          },
+          amountPaise
+        )
       : `order_mock_${crypto.randomBytes(8).toString('hex')}`;
 
-    booking.pricing.razorpayOrderId = orderId;
-    await booking.save();
+    await Payment.create({
+      user: req.user._id,
+      serviceType,
+      durationType,
+      amount: fare.totalAmount,
+      currency: 'INR',
+      razorpayOrderId: orderId,
+      status: 'created',
+      mode: liveMode ? 'live' : 'mock',
+    });
 
     return sendSuccess(res, 200, 'Payment order created successfully', {
       mode: liveMode ? 'live' : 'mock',
       keyId: liveMode ? process.env.RAZORPAY_KEY_ID : 'rzp_test_mock_key',
       orderId,
       amount: amountPaise,
-      amountInInr: booking.pricing.totalAmount,
+      amountInInr: fare.totalAmount,
       currency: 'INR',
-      bookingId: booking._id,
-      bookingCode: booking.bookingCode,
+      serviceType,
+      durationType,
     });
   } catch (error) {
     return next(error);
@@ -104,15 +165,11 @@ const createOrder = async (req, res, next) => {
 
 /**
  * POST /api/payments/verify
- * Verify Razorpay payment signature (live HMAC-SHA256 or mock mode) and mark booking paid.
+ * Verify Razorpay payment signature (live HMAC-SHA256 or mock mode) before booking creation.
  */
 const verifyPayment = async (req, res, next) => {
   try {
     const { bookingId, razorpayOrderId, razorpayPaymentId, razorpaySignature } = req.body;
-
-    if (!bookingId || !mongoose.Types.ObjectId.isValid(bookingId)) {
-      return next(new AppError('Valid bookingId is required.', 400));
-    }
 
     if (!razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
       return next(
@@ -121,26 +178,6 @@ const verifyPayment = async (req, res, next) => {
           400
         )
       );
-    }
-
-    const booking = await Booking.findById(bookingId);
-    if (!booking) {
-      return next(new AppError('Booking not found.', 404));
-    }
-
-    const isOwner = booking.bookedBy.toString() === req.user._id.toString();
-    if (!isOwner && req.user.role !== 'admin') {
-      return next(
-        new AppError('You do not have permission to verify payment for this booking.', 403)
-      );
-    }
-
-    if (booking.pricing.razorpayOrderId !== razorpayOrderId) {
-      return next(new AppError('Order ID does not match this booking.', 400));
-    }
-
-    if (booking.pricing.paymentStatus === 'paid') {
-      return sendSuccess(res, 200, 'Payment already verified', { booking });
     }
 
     const liveMode = hasLiveRazorpayConfig();
@@ -160,25 +197,88 @@ const verifyPayment = async (req, res, next) => {
       return next(new AppError('Invalid mock payment signature.', 400));
     }
 
-    booking.pricing.paymentStatus = 'paid';
-    booking.pricing.razorpayPaymentId = String(razorpayPaymentId).trim();
+    if (bookingId !== undefined) {
+      if (!mongoose.Types.ObjectId.isValid(bookingId)) {
+        return next(new AppError('Valid bookingId is required.', 400));
+      }
 
-    const entry = {
-      status: booking.status,
-      message: `Payment of ₹${booking.pricing.totalAmount} verified successfully.`,
-      photoUrl: '',
-      timestamp: new Date(),
-      updatedBy: req.user._id,
-    };
-    booking.timelineUpdates.push(entry);
-    await booking.save();
+      const booking = await Booking.findById(bookingId);
+      if (!booking) {
+        return next(new AppError('Booking not found.', 404));
+      }
 
-    const latestUpdate =
-      booking.timelineUpdates[booking.timelineUpdates.length - 1];
-    emitBookingUpdated(req, booking, latestUpdate);
+      const isOwner = booking.bookedBy.toString() === req.user._id.toString();
+      if (!isOwner && req.user.role !== 'admin') {
+        return next(
+          new AppError('You do not have permission to verify payment for this booking.', 403)
+        );
+      }
 
-    return sendSuccess(res, 200, 'Payment verified and booking marked as paid', {
-      booking,
+      if (booking.pricing.razorpayOrderId !== razorpayOrderId) {
+        return next(new AppError('Order ID does not match this booking.', 400));
+      }
+
+      if (booking.pricing.paymentStatus === 'paid') {
+        return sendSuccess(res, 200, 'Payment already verified', {
+          verified: true,
+          paymentStatus: 'paid',
+          razorpayOrderId,
+          razorpayPaymentId: booking.pricing.razorpayPaymentId,
+          booking,
+        });
+      }
+
+      booking.pricing.paymentStatus = 'paid';
+      booking.pricing.razorpayPaymentId = String(razorpayPaymentId).trim();
+
+      const entry = {
+        status: booking.status,
+        message: `Payment of ₹${booking.pricing.totalAmount} verified successfully.`,
+        photoUrl: '',
+        timestamp: new Date(),
+        updatedBy: req.user._id,
+      };
+      booking.timelineUpdates.push(entry);
+      await booking.save();
+
+      const latestUpdate =
+        booking.timelineUpdates[booking.timelineUpdates.length - 1];
+      emitBookingUpdated(req, booking, latestUpdate);
+
+      return sendSuccess(res, 200, 'Payment verified and booking marked as paid', {
+        verified: true,
+        paymentStatus: 'paid',
+        razorpayOrderId,
+        razorpayPaymentId: booking.pricing.razorpayPaymentId,
+        booking,
+      });
+    }
+
+    const paymentRecord = await Payment.findOne({
+      razorpayOrderId: String(razorpayOrderId).trim(),
+    });
+    if (!paymentRecord) {
+      return next(new AppError('Payment order not found.', 404));
+    }
+
+    const isOwner = paymentRecord.user.toString() === req.user._id.toString();
+    if (!isOwner && req.user.role !== 'admin') {
+      return next(
+        new AppError('You do not have permission to verify this payment.', 403)
+      );
+    }
+
+    paymentRecord.status = 'paid';
+    paymentRecord.razorpayPaymentId = String(razorpayPaymentId).trim();
+    paymentRecord.verifiedAt = new Date();
+    await paymentRecord.save();
+
+    return sendSuccess(res, 200, 'Online payment verified successfully', {
+      verified: true,
+      paymentStatus: 'paid',
+      razorpayOrderId: paymentRecord.razorpayOrderId,
+      razorpayPaymentId: paymentRecord.razorpayPaymentId,
+      payment: paymentRecord,
     });
   } catch (error) {
     return next(error);

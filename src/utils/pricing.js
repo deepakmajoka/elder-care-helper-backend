@@ -1,4 +1,5 @@
 const AppError = require('./appError');
+const { calculateCommissionSplit } = require('../config/commission');
 
 const SERVICE_TYPES = [
   'hospital_visit',
@@ -64,6 +65,7 @@ const calculateFare = (serviceType, durationType) => {
   }
 
   const tier = PRICING_MATRIX[serviceType][durationType];
+  const commission = calculateCommissionSplit(tier.totalAmount);
 
   return {
     serviceType,
@@ -73,6 +75,9 @@ const calculateFare = (serviceType, durationType) => {
     baseAmount: tier.baseAmount,
     platformFee: tier.platformFee,
     totalAmount: tier.totalAmount,
+    platformCommissionPercent: commission.commissionPercent,
+    platformCommissionAmount: commission.platformCommissionAmount,
+    companionEarningAmount: commission.companionEarningAmount,
   };
 };
 

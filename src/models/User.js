@@ -8,8 +8,35 @@ const COMPANION_SERVICES = [
   'shopping_helper',
   'medicine_errand',
 ];
-const KYC_STATUSES = ['pending', 'verified', 'rejected'];
+const KYC_STATUSES = ['pending', 'verified', 'approved', 'rejected'];
 const PREFERRED_CUSTOMER_GENDERS = ['any', 'female_only', 'elderly_only'];
+
+const geoPointSchema = new mongoose.Schema(
+  {
+    type: {
+      type: String,
+      enum: ['Point'],
+      required: true,
+      default: 'Point',
+    },
+    coordinates: {
+      type: [Number],
+      required: true,
+      validate: {
+        validator: (val) =>
+          Array.isArray(val) &&
+          val.length === 2 &&
+          val.every((num) => typeof num === 'number' && Number.isFinite(num)) &&
+          val[0] >= -180 &&
+          val[0] <= 180 &&
+          val[1] >= -90 &&
+          val[1] <= 90,
+        message: 'currentLocation coordinates must be valid [lng, lat] numbers.',
+      },
+    },
+  },
+  { _id: false }
+);
 
 const addressSchema = new mongoose.Schema(
   {
@@ -99,6 +126,27 @@ const companionProfileSchema = new mongoose.Schema(
       default: 0,
       min: 0,
     },
+    upiId: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    bankAccountNumber: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    ifscCode: {
+      type: String,
+      trim: true,
+      uppercase: true,
+      default: '',
+    },
+    accountHolderName: {
+      type: String,
+      trim: true,
+      default: '',
+    },
   },
   { _id: false }
 );
@@ -156,6 +204,55 @@ const userSchema = new mongoose.Schema(
       type: addressSchema,
       default: () => ({}),
     },
+    city: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    state: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    pincode: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    currentLocation: {
+      type: geoPointSchema,
+      default: undefined,
+    },
+    isOnline: {
+      type: Boolean,
+      default: false,
+    },
+    isAadhaarVerified: {
+      type: Boolean,
+      default: false,
+    },
+    aadhaarVerifiedName: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    aadhaarLast4: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    aadhaarOtpSession: {
+      type: new mongoose.Schema(
+        {
+          refId: { type: String, trim: true, default: '' },
+          aadhaarLast4: { type: String, trim: true, default: '' },
+          expiresAt: { type: Date, default: null },
+        },
+        { _id: false }
+      ),
+      select: false,
+      default: undefined,
+    },
     companionProfile: {
       type: companionProfileSchema,
       default: undefined,
@@ -167,6 +264,8 @@ const userSchema = new mongoose.Schema(
   }
 );
 
+userSchema.index({ currentLocation: '2dsphere' }, { sparse: true });
+userSchema.index({ role: 1, isOnline: 1, 'companionProfile.kycStatus': 1 });
 userSchema.index({ role: 1, 'companionProfile.kycStatus': 1 });
 
 const User = mongoose.model('User', userSchema);

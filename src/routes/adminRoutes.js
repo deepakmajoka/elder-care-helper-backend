@@ -4,6 +4,8 @@ const {
   verifyCompanionKyc,
   listSosAlerts,
   updateSosAlertStatus,
+  listCompanionPayouts,
+  markPayoutPaid,
 } = require('../controllers/adminController');
 const { protect, authorizeRoles } = require('../middlewares/auth.middleware');
 
@@ -15,5 +17,7 @@ router.get('/companions', listCompanions);
 router.patch('/companion/:id/verify', verifyCompanionKyc);
 router.get('/sos-alerts', listSosAlerts);
 router.patch('/sos-alerts/:id', updateSosAlertStatus);
+router.get('/payouts', listCompanionPayouts);
+router.patch('/payouts/:bookingId/mark-paid', markPayoutPaid);
 
 module.exports = router;

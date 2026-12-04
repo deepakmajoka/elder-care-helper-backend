@@ -1,12 +1,16 @@
 const mongoose = require('mongoose');
 const User = require('../models/User');
 const { KYC_STATUSES } = require('../models/User');
+const Booking = require('../models/Booking');
+const { PAYOUT_STATUSES } = require('../models/Booking');
 const SosAlert = require('../models/SosAlert');
 const { SOS_STATUSES } = require('../models/SosAlert');
 const AppError = require('../utils/appError');
 const { sendSuccess } = require('../utils/apiResponse');
+const { getPlatformCommissionPercent } = require('../config/commission');
+const { sendNotificationToUser } = require('../utils/sendNotification');
 
-const VERIFICATION_DECISIONS = ['verified', 'rejected'];
+const VERIFICATION_DECISIONS = ['verified', 'approved', 'rejected'];
 
 /**
  * GET /api/admin/companions
@@ -147,11 +151,13 @@ const verifyCompanionKyc = async (req, res, next) => {
 
     companion.companionProfile.kycStatus = decision;
 
-    if (decision === 'verified') {
+    if (decision === 'verified' || decision === 'approved') {
       companion.companionProfile.kycRejectionReason = '';
       companion.companionProfile.isAvailable = true;
+      companion.isOnline = true;
     } else {
       companion.companionProfile.isAvailable = false;
+      companion.isOnline = false;
       companion.companionProfile.kycRejectionReason = req.body.rejectionReason
         ? String(req.body.rejectionReason).trim()
         : '';
@@ -167,9 +173,163 @@ const verifyCompanionKyc = async (req, res, next) => {
   }
 };
 
+/**
+ * GET /api/admin/payouts
+ * Track completed booking commission & companion payouts (filterable by ?payoutStatus=pending|paid).
+ */
+const listCompanionPayouts = async (req, res, next) => {
+  try {
+    const { payoutStatus, companionId } = req.query;
+    const query = {
+      status: 'completed',
+      assignedCompanion: { $ne: null },
+    };
+
+    if (payoutStatus !== undefined) {
+      if (!PAYOUT_STATUSES.includes(payoutStatus)) {
+        return next(
+          new AppError(
+            `Invalid payoutStatus filter. Allowed: ${PAYOUT_STATUSES.join(', ')}.`,
+            400
+          )
+        );
+      }
+      query.payoutStatus = payoutStatus;
+    }
+
+    if (companionId !== undefined) {
+      if (!mongoose.Types.ObjectId.isValid(companionId)) {
+        return next(new AppError('Invalid companionId filter.', 400));
+      }
+      query.assignedCompanion = companionId;
+    }
+
+    const bookings = await Booking.find(query)
+      .sort({ updatedAt: -1 })
+      .populate(
+        'assignedCompanion',
+        'fullName phone profilePhoto companionProfile.upiId companionProfile.bankAccountNumber companionProfile.ifscCode companionProfile.accountHolderName'
+      )
+      .populate('bookedBy', 'fullName phone')
+      .populate('payoutSettledBy', 'fullName phone');
+
+    const summary = bookings.reduce(
+      (acc, booking) => {
+        const gross = Number(booking.pricing?.totalAmount) || 0;
+        const commission = Number(booking.platformCommissionAmount) || 0;
+        const earning = Number(booking.companionEarningAmount) || 0;
+
+        acc.totalCompletedTrips += 1;
+        acc.totalGrossAmount += gross;
+        acc.totalPlatformCommission += commission;
+        acc.totalCompanionEarnings += earning;
+
+        if (booking.payoutStatus === 'paid') {
+          acc.paidPayoutCount += 1;
+          acc.paidPayoutAmount += earning;
+        } else {
+          acc.pendingPayoutCount += 1;
+          acc.pendingPayoutAmount += earning;
+        }
+        return acc;
+      },
+      {
+        platformCommissionPercent: getPlatformCommissionPercent(),
+        totalCompletedTrips: 0,
+        totalGrossAmount: 0,
+        totalPlatformCommission: 0,
+        totalCompanionEarnings: 0,
+        pendingPayoutCount: 0,
+        pendingPayoutAmount: 0,
+        paidPayoutCount: 0,
+        paidPayoutAmount: 0,
+      }
+    );
+
+    return sendSuccess(res, 200, 'Companion payouts fetched successfully', {
+      summary,
+      count: bookings.length,
+      payouts: bookings,
+    });
+  } catch (error) {
+    return next(error);
+  }
+};
+
+/**
+ * PATCH /api/admin/payouts/:bookingId/mark-paid
+ * Mark a completed booking's companion payout as settled/paid.
+ */
+const markPayoutPaid = async (req, res, next) => {
+  try {
+    const { bookingId } = req.params;
+
+    if (!mongoose.Types.ObjectId.isValid(bookingId)) {
+      return next(new AppError('Invalid booking ID.', 400));
+    }
+
+    const booking = await Booking.findById(bookingId).populate(
+      'assignedCompanion',
+      'fullName phone companionProfile.upiId companionProfile.bankAccountNumber companionProfile.ifscCode companionProfile.accountHolderName'
+    );
+
+    if (!booking) {
+      return next(new AppError('Booking not found.', 404));
+    }
+
+    if (booking.status !== 'completed') {
+      return next(
+        new AppError(
+          'Only completed bookings can be marked as paid out to a companion.',
+          400
+        )
+      );
+    }
+
+    if (!booking.assignedCompanion) {
+      return next(
+        new AppError('Booking does not have an assigned companion.', 400)
+      );
+    }
+
+    if (booking.payoutStatus === 'paid') {
+      return next(
+        new AppError('Payout for this booking has already been marked as paid.', 400)
+      );
+    }
+
+    const reference = req.body.payoutReference || req.body.transactionId || '';
+
+    booking.payoutStatus = 'paid';
+    booking.payoutSettledAt = new Date();
+    booking.payoutSettledBy = req.user._id;
+    booking.payoutReference = String(reference).trim();
+    await booking.save();
+
+    await sendNotificationToUser(booking.assignedCompanion._id, {
+      title: `Payout Settled (${booking.bookingCode})`,
+      body: `₹${booking.companionEarningAmount} has been marked as paid to your payout account.`,
+      data: {
+        type: 'payout_paid',
+        bookingId: booking._id.toString(),
+        bookingCode: booking.bookingCode,
+        amount: String(booking.companionEarningAmount),
+      },
+    });
+
+    return sendSuccess(res, 200, 'Companion payout marked as paid successfully', {
+      booking,
+    });
+  } catch (error) {
+    return next(error);
+  }
+};
+
 module.exports = {
   listCompanions,
   verifyCompanionKyc,
   listSosAlerts,
   updateSosAlertStatus,
+  listCompanionPayouts,
+  markPayoutPaid,
 };

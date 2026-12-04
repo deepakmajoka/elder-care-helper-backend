@@ -86,6 +86,26 @@
 
 ---
 
+## Phase 8: Compulsory Online Payments, Platform Commission & Payout Ledger
+- [x] Add `PLATFORM_COMMISSION_PERCENT=20` to `.env.example` and `src/config/commission.js` (`getPlatformCommissionPercent`, `calculateCommissionSplit`)
+- [x] Create `Payment` Mongoose model (`src/models/Payment.js`) and update `src/controllers/paymentController.js` for pre-booking checkout (`POST /api/payments/create-order` -> `POST /api/payments/verify`)
+- [x] Enforce compulsory verified online payment (`paymentStatus: 'paid'`, `paymentMethod: 'online'`) in `Booking` model (`src/models/Booking.js`) and `POST /api/bookings` (`src/controllers/bookingController.js`), rejecting `pay_later` or unpaid bookings
+- [x] Store `platformCommissionAmount`, `companionEarningAmount`, and `payoutStatus` (`pending`, `paid`) on `Booking`, and include commission split in `calculateFare` (`src/utils/pricing.js`)
+- [x] Add `upiId`, `bankAccountNumber`, `ifscCode`, and `accountHolderName` to `User.companionProfile` (`src/models/User.js`, `src/controllers/authController.js`)
+- [x] Add Admin payout endpoints `GET /api/admin/payouts` and `PATCH /api/admin/payouts/:bookingId/mark-paid` (`src/controllers/adminController.js`, `src/routes/adminRoutes.js`)
+
+---
+
+## Phase 9: 8 km Geo-Matching, Live GPS Tracking, Automated Aadhaar OKYC & Trip Start PIN
+- [x] Add GeoJSON `currentLocation` (`2dsphere` index), `city`, `state`, `pincode`, `isOnline`, `isAadhaarVerified`, `aadhaarVerifiedName`, and `aadhaarLast4` on `User` (`src/models/User.js`)
+- [x] Add `PATCH /api/auth/location` (`src/controllers/authController.js`, `src/routes/authRoutes.js`) and Socket.IO `locationUpdate` / `join_partner` / `partner_location_update` handlers (`server.js`)
+- [x] Add `pickupCoords`, `destinationCoords`, `matchRadiusPreference` (`pickup` | `destination`), `lastPartnerLocation`, `startPin`, and `isStartPinVerified` on `Booking` (`src/models/Booking.js`)
+- [x] Implement 8 km (`$nearSphere`, 8000 m) geo-matching & real-time `new_job_available` Socket.IO dispatch in `createBooking` and 8 km radius filtering in `GET /api/bookings/available-jobs` (`src/controllers/bookingController.js`)
+- [x] Implement modular Aadhaar OKYC verification (`src/services/aadhaarOkyc.service.js`, `src/controllers/kycController.js`, `src/routes/kycRoutes.js`) with `KYC_MODE=mock` (`POST /api/kyc/aadhaar/send-otp` & `/verify-otp`) auto-approving `kycStatus: 'approved'`
+- [x] Auto-generate random 4-digit `startPin` on paid booking creation (visible to Customer, hidden from Companions) and require `startPin` validation in `PATCH /api/bookings/:id/status` before starting active trip from `reached_pickup`
+
+---
+
 ## Created Files
 - `AGENTS.md` — Project coding standards and workflow rules
 - `progress.md` — Module, file, model, and endpoint tracker
@@ -97,18 +117,23 @@
 - `server.js` — HTTP server, Socket.IO initialization & booking room handlers, DB connection, and graceful shutdown
 - `src/app.js` — Express application setup, `trust proxy`, `helmet`, `compression`, CORS, `morgan`, body parsers, static uploads, rate-limited `/api` routes, and error handlers
 - `src/config/db.js` — Mongoose MongoDB connection, disconnect, and status helpers
+- `src/config/commission.js` — Configurable platform commission percent (`PLATFORM_COMMISSION_PERCENT`) and 20/80 split helper
 - `src/scripts/seedAdmin.js` — Local admin user seed script (`+919999999999`)
-- `src/models/User.js` — User & CompanionProfile Mongoose schema (including `fcmToken`) and enum constants
-- `src/models/Booking.js` — Booking Mongoose schema with atomic `bookingCode` generation, `timelineUpdates`, `isReviewed`, `cancellationReason`, and `cancelledBy`
+- `src/models/User.js` — User & CompanionProfile Mongoose schema (including `fcmToken`, `upiId`, `bankAccountNumber`, `ifscCode`, `accountHolderName`) and enum constants
+- `src/models/Payment.js` — Pre-booking Razorpay payment order & verification Mongoose schema
+- `src/models/Booking.js` — Booking Mongoose schema with compulsory paid verification, commission/payout fields (`platformCommissionAmount`, `companionEarningAmount`, `payoutStatus`), atomic `bookingCode` generation, `timelineUpdates`, `isReviewed`, `cancellationReason`, and `cancelledBy`
 - `src/models/Review.js` — Booking ratings (1–5) & feedback Mongoose schema
 - `src/models/SosAlert.js` — High-priority SOS emergency alert Mongoose schema
+- `src/services/aadhaarOkyc.service.js` — Modular Aadhaar OKYC OTP service supporting `KYC_MODE=mock` and Cashfree/Setu provider APIs
 - `src/controllers/health.controller.js` — Health check request handler
-- `src/controllers/authController.js` — OTP auth, FCM token update, profile retrieval/update, and companion KYC submission handlers
-- `src/controllers/adminController.js` — Admin companion listing, KYC verification, and SOS alert listing/resolution handlers
-- `src/controllers/bookingController.js` — Fare calculator, booking creation, cancellation, customer history, job discovery, atomic acceptance, status progression, proof uploads, live tracking, review, companion reviews, SOS, and FCM notification triggers
+- `src/controllers/authController.js` — OTP auth, FCM token update, live GPS location update, profile retrieval/update, and companion KYC submission handlers
+- `src/controllers/kycController.js` — Automated Aadhaar OKYC OTP initiation & verification handlers
+- `src/controllers/adminController.js` — Admin companion listing, KYC verification, payouts settlement, and SOS alert listing/resolution handlers
+- `src/controllers/bookingController.js` — Fare calculator, booking creation with 8 km `$nearSphere` matching & 4-digit `startPin`, cancellation, customer history, job discovery, atomic acceptance, status progression with PIN guard, proof uploads, live tracking, review, companion reviews, SOS, and FCM notification triggers
 - `src/controllers/paymentController.js` — Razorpay order creation & signature verification (live + mock mode)
 - `src/routes/health.routes.js` — Health check router
-- `src/routes/authRoutes.js` — Auth, FCM token, profile, and companion KYC routes
+- `src/routes/authRoutes.js` — Auth, FCM token, GPS location, profile, and companion KYC routes
+- `src/routes/kycRoutes.js` — Automated Aadhaar OKYC routes (`/api/kyc/aadhaar/send-otp`, `/verify-otp`)
 - `src/routes/adminRoutes.js` — Admin routes
 - `src/routes/bookingRoutes.js` — Booking, pricing, live tracking, proof upload, cancel, review, and SOS routes
 - `src/routes/paymentRoutes.js` — Razorpay payment order & verification routes
@@ -142,12 +167,17 @@
 | `POST` | `/api/auth/verify-otp` | Public | Verify mock OTP (`123456`), create/fetch user, return JWT & profile | Done |
 | `GET` | `/api/auth/me` | JWT (`protect`) | Get authenticated user's profile | Done |
 | `PATCH` | `/api/auth/fcm-token` | JWT (`protect`) | Save or update user's FCM device token | Done |
+| `PATCH` | `/api/auth/location` | JWT (`protect`) | Update partner GeoJSON `[lng, lat]`, city, state, online state & live trip broadcast | Done |
 | `PUT` | `/api/auth/profile` | JWT (`protect`) | Update profile details, optional photo upload, and address | Done |
 | `POST` | `/api/auth/companion/kyc` | JWT (`companion`) | Upload KYC docs (`aadhaar`, `idCard`, `selfie`) and select services | Done |
+| `POST` | `/api/kyc/aadhaar/send-otp` | JWT (`companion`, `admin`) | Send Aadhaar OKYC OTP (`KYC_MODE=mock` returns `123456` hint) | Done |
+| `POST` | `/api/kyc/aadhaar/verify-otp` | JWT (`companion`, `admin`) | Verify Aadhaar OKYC OTP & auto-approve `kycStatus: 'approved'` | Done |
 | `GET` | `/api/admin/companions` | JWT (`admin`) | List companions (`?kycStatus=pending\|verified\|rejected`) | Done |
 | `PATCH` | `/api/admin/companion/:id/verify` | JWT (`admin`) | Approve (`verified`) or reject (`rejected`) companion KYC | Done |
 | `GET` | `/api/admin/sos-alerts` | JWT (`admin`) | List SOS alerts (`?status=active\|acknowledged\|resolved`) | Done |
 | `PATCH` | `/api/admin/sos-alerts/:id` | JWT (`admin`) | Acknowledge or resolve an SOS alert | Done |
+| `GET` | `/api/admin/payouts` | JWT (`admin`) | List completed trip commission & companion payouts (`?payoutStatus=pending\|paid`) | Done |
+| `PATCH` | `/api/admin/payouts/:bookingId/mark-paid` | JWT (`admin`) | Mark a completed booking payout to a companion as paid | Done |
 | `POST` | `/api/bookings/calculate-fare` | Public | Calculate transparent fare for `serviceType` & `durationType` | Done |
 | `POST` | `/api/bookings` | JWT (`customer`, `admin`) | Create a new care/shopping booking | Done |
 | `GET` | `/api/bookings/my-bookings` | JWT (`protect`) | List active & past bookings (`?type=active\|past`) | Done |
@@ -167,7 +197,9 @@
 
 ## Real-Time Socket.IO Events (`server.js`)
 - `join_booking` / `leave_booking`: Client joins or leaves room `booking_<bookingId>`
+- `join_partner`: Companion joins `partner_<partnerId>` dispatch room (also auto-joined via JWT handshake)
+- `new_job_available`: Emitted directly to `partner_<partnerId>` rooms for online/KYC-approved companions within 8 km (`$nearSphere`)
 - `booking_updated`: Emitted to `booking_<bookingId>` on booking assignment, cancellation, payment verification, status updates, proof uploads, and SOS alerts
-- `location_update` -> `companion_location`: Relays live companion coordinates (`lat`, `lng`) to `booking_<bookingId>`
+- `locationUpdate` / `location_update` -> `partner_location_update` & `companion_location`: Updates partner `[lng, lat]`, `city`, `state`, saves `Booking.lastPartnerLocation`, and relays live location to `booking_<bookingId>`
 - `sos_alert`: Emitted to `booking_<bookingId>` and globally on emergency SOS trigger
 - `booking:assigned`: Global broadcast on companion acceptance

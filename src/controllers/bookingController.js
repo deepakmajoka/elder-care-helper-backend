@@ -1,14 +1,25 @@
 const mongoose = require('mongoose');
 const Booking = require('../models/Booking');
+const Payment = require('../models/Payment');
 const User = require('../models/User');
 const Review = require('../models/Review');
 const SosAlert = require('../models/SosAlert');
-const { BOOKING_STATUSES, PREFERRED_COMPANION_GENDERS } = require('../models/Booking');
+const {
+  BOOKING_STATUSES,
+  PREFERRED_COMPANION_GENDERS,
+  MATCH_RADIUS_PREFERENCES,
+} = require('../models/Booking');
 const AppError = require('../utils/appError');
 const { sendSuccess } = require('../utils/apiResponse');
 const { calculateFare, calculateDistanceKm } = require('../utils/pricing');
+const { calculateCommissionSplit } = require('../config/commission');
 const { resolveUploadedFileUrl } = require('../utils/cloudinary');
 const { sendNotificationToUser } = require('../utils/sendNotification');
+
+const APPROVED_KYC_STATUSES = ['approved', 'verified'];
+const MAX_MATCH_RADIUS_KM = 8;
+const MAX_MATCH_RADIUS_METERS = 8000;
+const ACTIVE_START_STAGES = ['in_progress', 'reached_hospital_or_market'];
 
 const ACTIVE_STATUSES = [
   'pending_assignment',
@@ -124,8 +135,87 @@ const buildCompanionJobMatchFilter = (companion, bookingId = null) => {
   return filter;
 };
 
+const parseLngLatPair = (rawCoords, fallbackLocation = null) => {
+  if (Array.isArray(rawCoords) && rawCoords.length === 2) {
+    const lng = Number(rawCoords[0]);
+    const lat = Number(rawCoords[1]);
+    if (
+      Number.isFinite(lng) &&
+      Number.isFinite(lat) &&
+      lng >= -180 &&
+      lng <= 180 &&
+      lat >= -90 &&
+      lat <= 90
+    ) {
+      return [lng, lat];
+    }
+  }
+  if (
+    fallbackLocation &&
+    fallbackLocation.lng !== undefined &&
+    fallbackLocation.lat !== undefined
+  ) {
+    const lng = Number(fallbackLocation.lng);
+    const lat = Number(fallbackLocation.lat);
+    if (
+      Number.isFinite(lng) &&
+      Number.isFinite(lat) &&
+      lng >= -180 &&
+      lng <= 180 &&
+      lat >= -90 &&
+      lat <= 90
+    ) {
+      return [lng, lat];
+    }
+  }
+  return undefined;
+};
+
+const resolveBookingTargetLatLng = (bookingObj) => {
+  const pref = bookingObj.matchRadiusPreference || 'pickup';
+  const destCoords = bookingObj.destinationCoords;
+  const pickCoords = bookingObj.pickupCoords;
+
+  if (pref === 'destination' && Array.isArray(destCoords) && destCoords.length === 2) {
+    return { lng: destCoords[0], lat: destCoords[1] };
+  }
+  if (
+    pref === 'destination' &&
+    typeof bookingObj.destinationLocation?.lat === 'number' &&
+    typeof bookingObj.destinationLocation?.lng === 'number'
+  ) {
+    return {
+      lng: bookingObj.destinationLocation.lng,
+      lat: bookingObj.destinationLocation.lat,
+    };
+  }
+  if (Array.isArray(pickCoords) && pickCoords.length === 2) {
+    return { lng: pickCoords[0], lat: pickCoords[1] };
+  }
+  if (
+    typeof bookingObj.pickupLocation?.lat === 'number' &&
+    typeof bookingObj.pickupLocation?.lng === 'number'
+  ) {
+    return {
+      lng: bookingObj.pickupLocation.lng,
+      lat: bookingObj.pickupLocation.lat,
+    };
+  }
+  return null;
+};
+
+const stripStartPin = (bookingOrDoc) => {
+  if (!bookingOrDoc) return bookingOrDoc;
+  const obj =
+    typeof bookingOrDoc.toObject === 'function'
+      ? bookingOrDoc.toObject()
+      : { ...bookingOrDoc };
+  delete obj.startPin;
+  return obj;
+};
+
 /**
- * Resolve companion coordinates from query params (?lat=&lng=) or user address.
+ * Resolve companion coordinates from query params (?lat=&lng=), GeoJSON currentLocation ([lng, lat]), or legacy address.coordinates ([lat, lng]).
  * @param {object} req
  * @returns {{ lat: number, lng: number }|null}
  */
@@ -136,6 +226,16 @@ const resolveCompanionCoordinates = (req) => {
     if (Number.isFinite(lat) && Number.isFinite(lng)) {
       return { lat, lng };
     }
+  }
+
+  const geoCoords = req.user.currentLocation?.coordinates;
+  if (
+    Array.isArray(geoCoords) &&
+    geoCoords.length === 2 &&
+    Number.isFinite(geoCoords[0]) &&
+    Number.isFinite(geoCoords[1])
+  ) {
+    return { lng: geoCoords[0], lat: geoCoords[1] };
   }
 
   const coords = req.user.address?.coordinates;
@@ -168,7 +268,7 @@ const calculateBookingFare = async (req, res, next) => {
 
 /**
  * POST /api/bookings
- * Create a new care or shopping companion booking.
+ * Create a new care or shopping companion booking ONLY after verified online payment.
  */
 const createBooking = async (req, res, next) => {
   try {
@@ -181,8 +281,65 @@ const createBooking = async (req, res, next) => {
       timeSlot,
       pickupLocation,
       destinationLocation,
+      pickupCoords,
+      destinationCoords,
+      matchRadiusPreference,
       specialInstructions,
+      paymentMethod,
+      paymentMode,
+      paymentStatus,
+      payLater,
+      pricing,
     } = req.body;
+
+    const requestedMethod = String(
+      paymentMethod || paymentMode || pricing?.paymentMethod || 'online'
+    )
+      .trim()
+      .toLowerCase();
+
+    if (
+      payLater === true ||
+      payLater === 'true' ||
+      ['pay_later', 'paylater', 'cash', 'cod', 'offline'].includes(requestedMethod) ||
+      requestedMethod !== 'online'
+    ) {
+      return next(
+        new AppError(
+          'Pay Later and cash options are disabled. 100% online payment is compulsory before creating a booking.',
+          400
+        )
+      );
+    }
+
+    const requestedPaymentStatus = paymentStatus ?? pricing?.paymentStatus;
+    if (
+      requestedPaymentStatus !== undefined &&
+      String(requestedPaymentStatus).trim().toLowerCase() !== 'paid'
+    ) {
+      return next(
+        new AppError(
+          "Booking can only be created after online payment verification (paymentStatus: 'paid').",
+          400
+        )
+      );
+    }
+
+    const razorpayOrderId = String(
+      req.body.razorpayOrderId || pricing?.razorpayOrderId || ''
+    ).trim();
+    const razorpayPaymentId = String(
+      req.body.razorpayPaymentId || pricing?.razorpayPaymentId || ''
+    ).trim();
+
+    if (!razorpayOrderId || !razorpayPaymentId) {
+      return next(
+        new AppError(
+          'Verified online payment is required (razorpayOrderId and razorpayPaymentId must be provided).',
+          400
+        )
+      );
+    }
 
     if (!beneficiaryDetails || typeof beneficiaryDetails !== 'object') {
       return next(new AppError('beneficiaryDetails is required.', 400));
@@ -217,7 +374,73 @@ const createBooking = async (req, res, next) => {
       );
     }
 
+    const resolvedMatchPref = matchRadiusPreference || 'pickup';
+    if (!MATCH_RADIUS_PREFERENCES.includes(resolvedMatchPref)) {
+      return next(
+        new AppError(
+          `Invalid matchRadiusPreference. Allowed: ${MATCH_RADIUS_PREFERENCES.join(', ')}.`,
+          400
+        )
+      );
+    }
+
+    const resolvedPickupCoords = parseLngLatPair(pickupCoords, pickupLocation);
+    const resolvedDestinationCoords = parseLngLatPair(
+      destinationCoords,
+      destinationLocation
+    );
+
     const fare = calculateFare(serviceType, durationType);
+
+    const paymentRecord = await Payment.findOne({ razorpayOrderId });
+    if (!paymentRecord) {
+      return next(
+        new AppError(
+          'Online payment order not found. Please complete /api/payments/create-order and /api/payments/verify first.',
+          400
+        )
+      );
+    }
+
+    const isPaymentOwner =
+      paymentRecord.user.toString() === req.user._id.toString();
+    if (!isPaymentOwner && req.user.role !== 'admin') {
+      return next(
+        new AppError('Payment order does not belong to the authenticated user.', 403)
+      );
+    }
+
+    if (paymentRecord.status !== 'paid') {
+      return next(
+        new AppError(
+          'Payment is not verified yet. Complete online payment verification before booking.',
+          400
+        )
+      );
+    }
+
+    if (paymentRecord.razorpayPaymentId !== razorpayPaymentId) {
+      return next(
+        new AppError('Provided razorpayPaymentId does not match verified payment.', 400)
+      );
+    }
+
+    if (paymentRecord.booking) {
+      return next(
+        new AppError('This verified payment has already been used for another booking.', 400)
+      );
+    }
+
+    if (paymentRecord.amount !== fare.totalAmount) {
+      return next(
+        new AppError(
+          `Verified payment amount (₹${paymentRecord.amount}) does not match booking total (₹${fare.totalAmount}).`,
+          400
+        )
+      );
+    }
+
+    const commissionSplit = calculateCommissionSplit(fare.totalAmount);
 
     const booking = await Booking.create({
       bookedBy: req.user._id,
@@ -229,18 +452,120 @@ const createBooking = async (req, res, next) => {
       timeSlot: String(timeSlot).trim(),
       pickupLocation,
       destinationLocation: destinationLocation || {},
+      pickupCoords: resolvedPickupCoords,
+      destinationCoords: resolvedDestinationCoords,
+      matchRadiusPreference: resolvedMatchPref,
       specialInstructions: specialInstructions ? String(specialInstructions).trim() : '',
       pricing: {
         baseAmount: fare.baseAmount,
         platformFee: fare.platformFee,
         totalAmount: fare.totalAmount,
-        paymentStatus: 'pending',
+        paymentMethod: 'online',
+        paymentStatus: 'paid',
+        razorpayOrderId,
+        razorpayPaymentId,
       },
+      platformCommissionAmount: commissionSplit.platformCommissionAmount,
+      companionEarningAmount: commissionSplit.companionEarningAmount,
+      payoutStatus: 'pending',
       assignedCompanion: null,
       status: 'pending_assignment',
+      timelineUpdates: [
+        {
+          status: 'pending_assignment',
+          message: `Booking confirmed with verified online payment of ₹${fare.totalAmount}.`,
+          photoUrl: '',
+          timestamp: new Date(),
+          updatedBy: req.user._id,
+        },
+      ],
     });
 
-    return sendSuccess(res, 201, 'Booking created successfully', { booking });
+    paymentRecord.booking = booking._id;
+    await paymentRecord.save();
+
+    // Geo-match nearby online & KYC-approved partners within 8 km via $nearSphere
+    const targetCoords =
+      resolvedMatchPref === 'destination'
+        ? resolvedDestinationCoords || resolvedPickupCoords
+        : resolvedPickupCoords || resolvedDestinationCoords;
+
+    let nearbyPartnersMatched = 0;
+    if (Array.isArray(targetCoords) && targetCoords.length === 2) {
+      const geoMatchQuery = {
+        role: 'companion',
+        isOnline: true,
+        'companionProfile.kycStatus': { $in: APPROVED_KYC_STATUSES },
+        'companionProfile.servicesOffered': serviceType,
+        currentLocation: {
+          $nearSphere: {
+            $geometry: {
+              type: 'Point',
+              coordinates: targetCoords,
+            },
+            $maxDistance: MAX_MATCH_RADIUS_METERS,
+          },
+        },
+      };
+
+      if (preferredCompanionGender === 'male' || preferredCompanionGender === 'female') {
+        geoMatchQuery.gender = preferredCompanionGender;
+      }
+
+      const nearbyCompanions = await User.find(geoMatchQuery).select(
+        '_id fullName phone fcmToken companionProfile.preferredCustomerGender'
+      );
+
+      const eligibleNearby = nearbyCompanions.filter((comp) => {
+        const pref = comp.companionProfile?.preferredCustomerGender || 'any';
+        if (pref === 'female_only' && beneficiaryDetails.gender !== 'female') {
+          return false;
+        }
+        if (
+          pref === 'elderly_only' &&
+          (beneficiaryDetails.age === undefined || Number(beneficiaryDetails.age) < 60)
+        ) {
+          return false;
+        }
+        return true;
+      });
+
+      nearbyPartnersMatched = eligibleNearby.length;
+      const io = req.app.get('io');
+      const partnerPayloadBooking = stripStartPin(booking);
+
+      await Promise.all(
+        eligibleNearby.map(async (comp) => {
+          const compId = comp._id.toString();
+          if (io) {
+            io.to(`partner_${compId}`).emit('new_job_available', {
+              booking: partnerPayloadBooking,
+              bookingId: booking._id.toString(),
+              bookingCode: booking.bookingCode,
+              serviceType: booking.serviceType,
+              matchRadiusKm: MAX_MATCH_RADIUS_KM,
+              matchRadiusPreference: resolvedMatchPref,
+              timestamp: new Date().toISOString(),
+            });
+          }
+
+          await sendNotificationToUser(comp._id, {
+            title: `New Job Nearby (${booking.bookingCode})`,
+            body: `New ${booking.serviceType.replace(/_/g, ' ')} request within ${MAX_MATCH_RADIUS_KM} km.`,
+            data: {
+              type: 'new_job_available',
+              bookingId: booking._id.toString(),
+              bookingCode: booking.bookingCode,
+            },
+          });
+        })
+      );
+    }
+
+    return sendSuccess(res, 201, 'Booking created and confirmed with online payment', {
+      booking,
+      nearbyPartnersMatched,
+    });
   } catch (error) {
     return next(error);
   }
@@ -285,14 +610,26 @@ const getMyBookings = async (req, res, next) => {
         .limit(limit)
         .populate(
           'assignedCompanion',
-          'fullName phone profilePhoto gender age companionProfile.rating companionProfile.totalTrips companionProfile.qualification'
+          'fullName phone profilePhoto gender age isAadhaarVerified aadhaarLast4 companionProfile.kycStatus companionProfile.rating companionProfile.totalTrips companionProfile.qualification'
         )
         .populate('bookedBy', 'fullName phone'),
       Booking.countDocuments(query),
     ]);
 
+    const safeBookings = bookings.map((item) => {
+      const obj = item.toObject();
+      const ownerId = obj.bookedBy?._id?.toString() || obj.bookedBy?.toString();
+      if (
+        req.user.role === 'companion' &&
+        ownerId !== req.user._id.toString()
+      ) {
+        delete obj.startPin;
+      }
+      return obj;
+    });
+
     return sendSuccess(res, 200, 'Bookings fetched successfully', {
-      bookings,
+      bookings: safeBookings,
       pagination: {
         total,
         page,
@@ -312,16 +649,16 @@ const getMyBookings = async (req, res, next) => {
 const getAvailableJobs = async (req, res, next) => {
   try {
     const companion = req.user;
-    if (companion.companionProfile?.kycStatus !== 'verified') {
+    if (!APPROVED_KYC_STATUSES.includes(companion.companionProfile?.kycStatus)) {
       return next(
-        new AppError('Your companion KYC must be verified to view available jobs.', 403)
+        new AppError('Your companion KYC must be approved or verified to view available jobs.', 403)
       );
     }
 
     const maxDistanceKm =
       req.query.maxDistanceKm !== undefined
-        ? Math.max(1, Number(req.query.maxDistanceKm) || 25)
-        : 25;
+        ? Math.min(MAX_MATCH_RADIUS_KM, Math.max(1, Number(req.query.maxDistanceKm) || MAX_MATCH_RADIUS_KM))
+        : MAX_MATCH_RADIUS_KM;
 
     const matchFilter = buildCompanionJobMatchFilter(companion);
     const openBookings = await Booking.find(matchFilter)
@@ -332,21 +669,16 @@ const getAvailableJobs = async (req, res, next) => {
 
     const jobs = openBookings
       .map((booking) => {
-        const bookingObj = booking.toObject();
-        const pickupLat = bookingObj.pickupLocation?.lat;
-        const pickupLng = bookingObj.pickupLocation?.lng;
+        const bookingObj = stripStartPin(booking);
+        const target = resolveBookingTargetLatLng(bookingObj);
 
         let distanceKm = null;
-        if (
-          companionCoords &&
-          typeof pickupLat === 'number' &&
-          typeof pickupLng === 'number'
-        ) {
+        if (companionCoords && target) {
           distanceKm = calculateDistanceKm(
             companionCoords.lat,
             companionCoords.lng,
-            pickupLat,
-            pickupLng
+            target.lat,
+            target.lng
           );
         }
 
@@ -355,7 +687,10 @@ const getAvailableJobs = async (req, res, next) => {
           distanceKm,
         };
       })
-      .filter((job) => job.distanceKm === null || job.distanceKm <= maxDistanceKm)
+      .filter((job) => {
+        if (!companionCoords) return true;
+        return job.distanceKm !== null && job.distanceKm <= maxDistanceKm;
+      })
       .sort((a, b) => {
         if (a.distanceKm !== null && b.distanceKm !== null) {
           return a.distanceKm - b.distanceKm;
@@ -388,9 +723,9 @@ const acceptBooking = async (req, res, next) => {
       return next(new AppError('Invalid booking ID.', 400));
     }
 
-    if (companion.companionProfile?.kycStatus !== 'verified') {
+    if (!APPROVED_KYC_STATUSES.includes(companion.companionProfile?.kycStatus)) {
       return next(
-        new AppError('Your companion KYC must be verified to accept jobs.', 403)
+        new AppError('Your companion KYC must be approved or verified to accept jobs.', 403)
       );
     }
 
@@ -417,7 +752,7 @@ const acceptBooking = async (req, res, next) => {
       .populate('bookedBy', 'fullName phone')
       .populate(
         'assignedCompanion',
-        'fullName phone profilePhoto gender age companionProfile.rating companionProfile.totalTrips'
+        'fullName phone profilePhoto gender age isAadhaarVerified aadhaarLast4 companionProfile.kycStatus companionProfile.rating companionProfile.totalTrips'
       );
 
     if (!updatedBooking) {
@@ -466,7 +801,7 @@ const acceptBooking = async (req, res, next) => {
     }
 
     return sendSuccess(res, 200, 'Booking accepted successfully', {
-      booking: updatedBooking,
+      booking: stripStartPin(updatedBooking),
     });
   } catch (error) {
     return next(error);
@@ -497,6 +832,24 @@ const updateBookingStatus = async (req, res, next) => {
       return next(
         new AppError(`Cannot update status once booking is ${booking.status}.`, 400)
       );
+    }
+
+    if (
+      ACTIVE_START_STAGES.includes(status) &&
+      booking.status === 'reached_pickup' &&
+      !booking.isStartPinVerified
+    ) {
+      const providedPin =
+        req.body.startPin !== undefined ? String(req.body.startPin).trim() : '';
+      if (!providedPin || providedPin !== booking.startPin) {
+        return next(
+          new AppError(
+            'Valid 4-digit trip start PIN (startPin) is required to start the active trip.',
+            400
+          )
+        );
+      }
+      booking.isStartPinVerified = true;
     }
 
     const entry = {
@@ -537,7 +890,7 @@ const updateBookingStatus = async (req, res, next) => {
     });
 
     return sendSuccess(res, 200, 'Booking status updated successfully', {
-      booking,
+      booking: stripStartPin(booking),
       latestUpdate,
     });
   } catch (error) {
@@ -604,7 +957,8 @@ const uploadBookingProof = async (req, res, next) => {
     });
 
     return sendSuccess(res, 200, 'Proof uploaded successfully', {
-      booking,
+      booking:
+        req.user.role === 'companion' ? stripStartPin(booking) : booking,
       latestUpdate,
     });
   } catch (error) {
@@ -628,7 +982,7 @@ const getBookingLiveStatus = async (req, res, next) => {
       .populate('bookedBy', 'fullName phone profilePhoto')
       .populate(
         'assignedCompanion',
-        'fullName phone profilePhoto gender age companionProfile.rating companionProfile.totalTrips companionProfile.qualification'
+        'fullName phone profilePhoto gender age isAadhaarVerified aadhaarLast4 companionProfile.kycStatus companionProfile.rating companionProfile.totalTrips companionProfile.qualification'
       )
       .populate('timelineUpdates.updatedBy', 'fullName role profilePhoto');
 
@@ -654,6 +1008,9 @@ const getBookingLiveStatus = async (req, res, next) => {
 
     const bookingObj = booking.toObject();
     bookingObj.timelineUpdates = sortedTimeline;
+    if (!isOwner && !isAdmin) {
+      delete bookingObj.startPin;
+    }
 
     return sendSuccess(res, 200, 'Live booking status fetched successfully', {
       booking: bookingObj,
